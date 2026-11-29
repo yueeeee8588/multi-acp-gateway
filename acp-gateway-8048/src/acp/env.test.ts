@@ -69,13 +69,43 @@ describe("DEFAULT_CONFIG.agyPath", () => {
 });
 
 describe("resolveOfficialAgyBinary", () => {
-  test("prefers AGY_PATH over config.agyPath when both exist", () => {
-    const root = makeTempDir("agy-env-prio-");
+  test("prefers config.agyPath over AGY_PATH when both exist", () => {
+    const root = makeTempDir("agy-cfg-prio-");
     const envBin = touchBinary(path.join(root, "env"));
     const cfgBin = touchBinary(path.join(root, "cfg"));
 
     process.env.AGY_PATH = envBin;
-    expect(resolveOfficialAgyBinary(cfgBin)).toBe(envBin);
+    expect(resolveOfficialAgyBinary(cfgBin)).toBe(cfgBin);
+  });
+
+  test("uses AGY_PATH when config.agyPath is unset", () => {
+    const root = makeTempDir("agy-env-");
+    const envBin = touchBinary(path.join(root, "env"));
+
+    process.env.AGY_PATH = envBin;
+    expect(resolveOfficialAgyBinary("")).toBe(envBin);
+    expect(resolveOfficialAgyBinary(undefined)).toBe(envBin);
+  });
+
+  test("warns and falls back to AGY_PATH when configured agyPath does not exist", () => {
+    const root = makeTempDir("agy-cfg-fallback-env-");
+    const envBin = touchBinary(path.join(root, "env"));
+
+    process.env.AGY_PATH = envBin;
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+
+    try {
+      const resolved = resolveOfficialAgyBinary(path.join(root, "missing", "agy.exe"));
+      expect(resolved).toBe(envBin);
+      expect(warnings.some((w) => w.includes("does not exist"))).toBe(true);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 
   test("uses config.agyPath when AGY_PATH is unset", () => {

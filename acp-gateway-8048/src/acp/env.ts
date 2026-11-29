@@ -114,19 +114,6 @@ function warnInvalidAgyPathOnce(source: "env" | "config", candidate: string, mes
 }
 
 export function resolveOfficialAgyBinary(agyPath?: string): string {
-  const envAgyPath = process.env.AGY_PATH?.trim();
-  if (envAgyPath) {
-    if (isExistingFile(envAgyPath)) {
-      warnedInvalidAgyPaths.delete(`env:${envAgyPath}`);
-      return envAgyPath;
-    }
-    warnInvalidAgyPathOnce(
-      "env",
-      envAgyPath,
-      `[acp-8048] AGY_PATH is set to '${envAgyPath}', but file does not exist; falling back to config/auto-detection.`,
-    );
-  }
-
   const configAgyPath = agyPath?.trim();
   if (configAgyPath) {
     if (isExistingFile(configAgyPath)) {
@@ -136,7 +123,20 @@ export function resolveOfficialAgyBinary(agyPath?: string): string {
     warnInvalidAgyPathOnce(
       "config",
       configAgyPath,
-      `[acp-8048] Configured agyPath '${configAgyPath}' does not exist; falling back to auto-detection.`,
+      `[acp-8048] Configured agyPath '${configAgyPath}' does not exist; falling back to AGY_PATH/auto-detection.`,
+    );
+  }
+
+  const envAgyPath = process.env.AGY_PATH?.trim();
+  if (envAgyPath) {
+    if (isExistingFile(envAgyPath)) {
+      warnedInvalidAgyPaths.delete(`env:${envAgyPath}`);
+      return envAgyPath;
+    }
+    warnInvalidAgyPathOnce(
+      "env",
+      envAgyPath,
+      `[acp-8048] AGY_PATH is set to '${envAgyPath}', but file does not exist; falling back to auto-detection.`,
     );
   }
 
@@ -221,7 +221,7 @@ export function resolveOfficialAgyBinary(agyPath?: string): string {
   }
 
   throw new Error(
-    "Antigravity CLI (agy.exe / agy) binary not found. Checked AGY_PATH, config.agyPath, PATH, and standard install directories. Please install agy.exe or specify its path in config.agyPath or AGY_PATH.",
+    "Antigravity CLI (agy.exe / agy) binary not found. Checked config.agyPath, AGY_PATH, PATH, and standard install directories. Please install agy.exe or specify its path in config.agyPath or AGY_PATH.",
   );
 }
 
