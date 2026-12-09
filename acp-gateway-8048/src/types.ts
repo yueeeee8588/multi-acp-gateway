@@ -1,3 +1,6 @@
+import type { ErrorSource, ErrorStage } from "./engine/errors";
+import type { EngineKind, ModelEngineRule } from "./engine/types";
+
 // ============================================================================
 // Gemini /v1beta Native Types
 // ============================================================================
@@ -13,10 +16,15 @@ export interface GeminiFunctionCall {
   args?: Record<string, unknown>;
 }
 
+export type GeminiFunctionResponsePart =
+  | { text: string }
+  | { inlineData: GeminiInlineData };
+
 export interface GeminiFunctionResponse {
   id?: string;
   name: string;
   response: Record<string, unknown>;
+  parts?: GeminiFunctionResponsePart[];
 }
 
 export interface GeminiPart {
@@ -88,6 +96,8 @@ export type AccountStatus = 'ready' | 'disabled' | 'auth_required' | 'restricted
 
 export type AccountTier = 'pro' | 'standard';
 
+export type SubscriptionTier = 'ULTRA' | 'PRO' | 'FREE';
+
 export type QuotaPoolKey = 'gemini_flagship' | 'gemini_flash' | 'third_party';
 
 export interface PoolModelQuota {
@@ -117,6 +127,7 @@ export interface AccountQuotaSnapshot {
   /** 有池数据时，记录这些额度的采集时间。 */
   fetchedAt: number;
   projectId?: string;
+  subscriptionTier?: SubscriptionTier;
   pools: Record<QuotaPoolKey, PoolQuotaSummary | null>;
   /** 最近一次失败。已采集的池数据可能仍保留在快照中。 */
   error?: string;
@@ -137,6 +148,7 @@ export interface ModelAccountBinding {
 }
 
 export interface AccountRecord {
+  engineOverride?: EngineKind | null;
   modelAccessRule?: ModelAccessRule;
   id: string;
   label: string;
@@ -194,6 +206,17 @@ export interface SensitiveWordRule {
 }
 
 export interface GatewayConfig {
+  defaultEngine: EngineKind;
+  modelEngineRules: ModelEngineRule[];
+  tuiFallbackFromAcp: boolean;
+  tuiSparesMax: number;
+  tuiTurnTimeoutMs: number;
+  tuiParkTimeoutMs: number;
+  tuiSpareIdleMs: number;
+  tuiCarryConversations: boolean;
+  tuiAllowAttachmentRead: boolean;
+  /** TUI 引擎是否剥离 agy 原生默认系统提示词组件（false = 保真模式，true = 极简剥离模式）。 */
+  tuiExcludeDefaultComponents: boolean;
   /** Omitted by legacy configuration. The effective default is an empty list. */
   modelAccountBindings?: ModelAccountBinding[];
   port: number;
@@ -252,19 +275,29 @@ export interface PhaseTimingsMs {
   mcpSetup?: number;
   firstEvent?: number;
   total?: number;
+  pacingPlannedMs?: number;
+  pacingActualMs?: number;
   spawnMs?: number;
+  ptyReadyMs?: number;
+  experimentsMs?: number;
+  toolsListMs?: number;
+  pasteSubmitMs?: number;
+  firstTokenMs?: number;
   initializeMs?: number;
   sessionSetupMs?: number;
   setModelMs?: number;
   promptToFirstEventMs?: number;
   coldStart?: boolean;
   sessionResumed?: boolean;
+  spareMissReason?: string;
+  canReuseMissReason?: string;
 }
 
 export interface RequestAttempt {
   index: number;
   accountId: string;
   accountLabel: string;
+  engine?: EngineKind;
   requestedModel?: string;
   confirmedModel?: string;
   modelSelectionAcknowledged?: boolean;
@@ -272,6 +305,10 @@ export interface RequestAttempt {
   upstreamStatus?: number;
   reasonCode?: string;
   reasonText?: string;
+  errorSource?: ErrorSource;
+  errorStage?: ErrorStage;
+  exitCode?: number | null;
+  signal?: string | null;
   rawError?: string;
   phaseTimingsMs: PhaseTimingsMs;
 }

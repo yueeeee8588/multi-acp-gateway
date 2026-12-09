@@ -2,7 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { checkProxyReachable } from '../accounts/exit-probe';
 import { buildIsolatedAgyEnv, resolveAgyBinary } from '../acp/env';
 import { isSuggestionModeRequest } from '../acp/suggestion-guard';
-import { WorkerError, type WorkerModelSelection } from '../acp/worker';
+import { type WorkerModelSelection } from '../acp/worker';
+import {
+  MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN,
+  WorkerError,
+  formatCleanReasonText,
+  isEmptyOrThoughtOnlyError,
+  isLocalRateLimitError,
+  sanitizeDiagnosticText,
+  type AccountImpact,
+  type ErrorSource,
+  type ErrorStage,
+} from '../engine/errors';
+import type { EngineKind } from '../engine/types';
 import { getConfig, resolveEffectiveProxy } from '../config/settings';
 import { store } from '../db/store';
 import { eventBus } from '../logs/events';
@@ -38,6 +50,7 @@ export interface WorkerGenerateParams {
 export interface WorkerHandle {
   id: string;
   accountId: string;
+  readonly engine?: EngineKind;
   generate(params: WorkerGenerateParams): Promise<
     GeminiGenerateResponse & {
       cacheHit?: boolean;
@@ -65,6 +78,8 @@ export interface SchedulerSelectResult {
   queueTimedOut?: boolean;
   release?: () => void;
   onWorkerAcquired?: () => void;
+  pacingPlannedMs?: number;
+  pacingActualMs?: number;
 }
 
 export interface SchedulerLike {
@@ -93,7 +108,12 @@ export interface SchedulerLike {
     status?: number;
     reasonCode?: string;
     errorMessage?: string;
+    rawError?: string;
     isQuotaError?: boolean;
+    isLocalRateLimit?: boolean;
+    accountImpact?: AccountImpact;
+    errorSource?: ErrorSource;
+    errorStage?: ErrorStage;
     retryAfterMs?: number;
   }): { retryAfterSeconds?: number } | void;
   releaseSlot?(accountId: string): void;
@@ -192,6 +212,29 @@ const MODEL_DISCOVERY_TIMEOUT_MS = 15_000;
 let cachedModels: typeof SUPPORTED_GEMINI_MODELS | null = null;
 let cachedModelsAt = 0;
 let modelsRefreshInFlight: Promise<void> | null = null;
+let modelsRefreshInFlightForced = false;
+let lastBackgroundProbeAt: number | undefined;
+
+type AccountCatalog = { models: typeof SUPPORTED_GEMINI_MODELS; latest: Set<string>; stale: boolean; refreshedAt: number; lastProbeAt?: number; inFlight?: Promise<void> };
+const accountCatalogs = new Map<string, AccountCatalog>();
+const accountRefreshSequence = new Map<string, number>();
+const initialAccountRefreshes = new Map<string, Promise<void>>();
+const MISSING_MODEL_REPROBE_MS = 5 * 60_000;
+
+export function offerModelFamily(id: string): string {
+  const model = id.replace(/^models\//i, '').toLowerCase();
+  const gemini = /^(gemini-\d+(?:\.\d+)?-[a-z0-9]+)/.exec(model);
+  if (gemini) return gemini[1]!;
+  if (model.includes('opus')) return 'opus';
+  if (model.includes('claude')) return 'claude';
+  return model.replace(/-(?:low|medium|high|xhigh)$/i, '');
+}
+
+function catalogIncludes(ids: Set<string>, model: string): boolean {
+  const name = model.replace(/^models\//i, '').toLowerCase();
+  return ids.has(name) || [...ids].some(id => id.replace(/-(?:low|medium|high|xhigh)$/, '') === name);
+}
+
 
 export function parseAgyModelsOutput(stdout: string): string[] {
   const seen = new Set<string>();
@@ -231,7 +274,7 @@ export function parseAgyModelsOutput(stdout: string): string[] {
  * never resolves later than MODEL_DISCOVERY_TIMEOUT_MS, so a hung, slow or
  * crashing agy.exe can never stall or break the caller.
  */
-function spawnAgyModelsList(): Promise<string[]> {
+function spawnAgyModelsList(account?: AccountRecord): Promise<string[]> {
   return new Promise<string[]>((resolve) => {
     let settled = false;
     let proc: ReturnType<typeof Bun.spawn> | null = null;
@@ -244,9 +287,13 @@ function spawnAgyModelsList(): Promise<string[]> {
       resolve(ids);
     };
 
+    timer = setTimeout(() => {
+      try { proc?.kill(); } catch {}
+      settle([]);
+    }, MODEL_DISCOVERY_TIMEOUT_MS);
     void (async () => {
       try {
-        const readyAccount = store.listAccounts().find((acc) => acc.status === 'ready');
+        const readyAccount = account ?? store.listAccounts().find((acc) => acc.status === 'ready');
         if (!readyAccount) {
           settle([]);
           return;
@@ -260,6 +307,7 @@ function spawnAgyModelsList(): Promise<string[]> {
             return;
           }
         }
+        if (settled) return;
         const binaryPath = resolveAgyBinary(cfg.agyPath);
         const env = buildIsolatedAgyEnv({
           homeDir: readyAccount.homeDir,
@@ -271,14 +319,6 @@ function spawnAgyModelsList(): Promise<string[]> {
           stdout: 'pipe',
           stderr: 'pipe',
         });
-        timer = setTimeout(() => {
-          try {
-            proc?.kill();
-          } catch {
-            // ignore
-          }
-          settle([]);
-        }, MODEL_DISCOVERY_TIMEOUT_MS);
         if (proc.stdout && typeof proc.stdout !== 'number') {
           new Response(proc.stdout)
             .text()
@@ -296,7 +336,7 @@ function spawnAgyModelsList(): Promise<string[]> {
   });
 }
 
-export type ModelsFetcher = () => Promise<string[]>;
+export type ModelsFetcher = (account?: AccountRecord) => Promise<string[]>;
 let modelsFetcher: ModelsFetcher = spawnAgyModelsList;
 
 export function setModelsFetcherForTest(fetcher: ModelsFetcher | null): void {
@@ -307,23 +347,84 @@ export function resetModelCatalogCacheForTest(): void {
   cachedModels = null;
   cachedModelsAt = 0;
   modelsRefreshInFlight = null;
+  modelsRefreshInFlightForced = false;
+  lastBackgroundProbeAt = undefined;
+  accountCatalogs.clear();
+  accountRefreshSequence.clear();
+  initialAccountRefreshes.clear();
 }
 
-export async function refreshModelCatalogOnce(fetcher: ModelsFetcher = modelsFetcher): Promise<void> {
+export async function refreshModelCatalogOnce(
+  fetcher: ModelsFetcher = modelsFetcher,
+  account?: AccountRecord,
+  opts?: { force?: boolean },
+): Promise<void> {
+  const selected = account ?? store.listAccounts().find((acc) => acc.status === 'ready');
+  const key = selected?.id ?? '__aggregate__';
+  const sequence = (accountRefreshSequence.get(key) ?? 0) + 1;
+  accountRefreshSequence.set(key, sequence);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const ids = await fetcher();
-    if (ids.length > 0) {
-      cachedModels = ids.map((id) => buildModelEntry(id));
-      cachedModelsAt = Date.now();
+    const ids = await Promise.race([fetcher(selected), new Promise<string[]>(resolve => { timeout = setTimeout(() => resolve([]), MODEL_DISCOVERY_TIMEOUT_MS); })]);
+    if (accountRefreshSequence.get(key) !== sequence) return;
+    if (!ids.length) {
+      if (!cachedModels) { cachedModels = SUPPORTED_GEMINI_MODELS; cachedModelsAt = Date.now(); }
       return;
     }
-  } catch {
-    // Keep the previous (or static) catalog on any discovery failure.
-  }
-  if (!cachedModels) {
-    cachedModels = SUPPORTED_GEMINI_MODELS;
+    const previous = accountCatalogs.get(key);
+    const latest = new Set(ids.map(id => id.replace(/^models\//i, '').toLowerCase()));
+    // Exact IDs also cover family removal; an offered sibling is not a substitute.
+    const losesCachedId = previous?.models.some(model =>
+      !latest.has(model.name.replace(/^models\//i, '').toLowerCase()));
+    if (!opts?.force && previous && losesCachedId) {
+      previous.stale = true;
+      previous.latest = latest;
+      return;
+    }
+    const catalog: AccountCatalog = previous ?? { models: [], latest, stale: false, refreshedAt: 0 };
+    catalog.models = ids.map(id => buildModelEntry(id));
+    catalog.latest = latest;
+    catalog.stale = false;
+    catalog.refreshedAt = Date.now();
+    accountCatalogs.set(key, catalog);
+    const merged = new Map<string, (typeof SUPPORTED_GEMINI_MODELS)[number]>();
+    for (const item of accountCatalogs.values()) for (const model of item.models) merged.set(model.name, model);
+    cachedModels = [...merged.values()];
     cachedModelsAt = Date.now();
+  } catch {
+    // Keep the last known offer on failure.
+  } finally {
+    if (timeout) clearTimeout(timeout);
   }
+}
+
+/** A shrunk offer is never silently used for a model it no longer lists. */
+export async function ensureAccountModelOffer(account: AccountRecord, model: string): Promise<boolean> {
+  let catalog = accountCatalogs.get(account.id);
+  if (!catalog) {
+    if (!initialAccountRefreshes.has(account.id)) {
+      const pending = refreshModelCatalogOnce(modelsFetcher, account).finally(() => {
+        if (initialAccountRefreshes.get(account.id) === pending) initialAccountRefreshes.delete(account.id);
+      });
+      initialAccountRefreshes.set(account.id, pending);
+    }
+    return true;
+  }
+  if (!catalog.stale) {
+    if (Date.now() - catalog.refreshedAt >= MODEL_DISCOVERY_TTL_MS && !catalog.inFlight) {
+      catalog.inFlight = refreshModelCatalogOnce(modelsFetcher, account).finally(() => { catalog!.inFlight = undefined; });
+    }
+    return true;
+  }
+  if (catalogIncludes(catalog.latest, model)) return true;
+  const now = Date.now();
+  if (!catalog.inFlight && (catalog.lastProbeAt === undefined || now - catalog.lastProbeAt >= MISSING_MODEL_REPROBE_MS)) {
+    catalog.lastProbeAt = now;
+    catalog.inFlight = refreshModelCatalogOnce(modelsFetcher, account).finally(() => { catalog!.inFlight = undefined; });
+  }
+  if (catalog.inFlight) await catalog.inFlight;
+  catalog = accountCatalogs.get(account.id);
+  return !!catalog && catalogIncludes(catalog.latest, model);
 }
 
 export function isForceRefresh(url: URL): boolean {
@@ -332,13 +433,28 @@ export function isForceRefresh(url: URL): boolean {
 }
 
 /** Refresh the cached catalog off the request path; single-flight per process. */
-function refreshModelsInBackground(): Promise<void> {
-  if (!modelsRefreshInFlight) {
-    modelsRefreshInFlight = refreshModelCatalogOnce().finally(() => {
-      modelsRefreshInFlight = null;
-    });
+async function refreshModelsInBackground(force = false): Promise<void> {
+  // A forced request must not be satisfied by an already running guarded refresh.
+  while (force && modelsRefreshInFlight && !modelsRefreshInFlightForced) {
+    await modelsRefreshInFlight;
   }
-  return modelsRefreshInFlight;
+  if (!modelsRefreshInFlight) {
+    const now = Date.now();
+    // A guarded shrink leaves cachedModelsAt unchanged. Throttle subsequent
+    // catalog reads independently of the age of the last accepted offer.
+    if (!force && lastBackgroundProbeAt !== undefined &&
+        now - lastBackgroundProbeAt < MISSING_MODEL_REPROBE_MS) return;
+    if (!force) lastBackgroundProbeAt = now;
+    modelsRefreshInFlightForced = force;
+    const refresh = refreshModelCatalogOnce(modelsFetcher, undefined, force ? { force: true } : undefined).finally(() => {
+      if (modelsRefreshInFlight === refresh) {
+        modelsRefreshInFlight = null;
+        modelsRefreshInFlightForced = false;
+      }
+    });
+    modelsRefreshInFlight = refresh;
+  }
+  await modelsRefreshInFlight;
 }
 
 /**
@@ -353,7 +469,7 @@ export async function discoverAgyModels(forceRefresh = false): Promise<ReturnTyp
   const now = Date.now();
   const isFresh = cachedModels !== null && now - cachedModelsAt < MODEL_DISCOVERY_TTL_MS;
   if (forceRefresh) {
-    await refreshModelsInBackground();
+    await refreshModelsInBackground(true);
   } else if (!isFresh) {
     void refreshModelsInBackground();
   }
@@ -481,17 +597,22 @@ function buildUsageMetadata(
   req: GeminiGenerateRequest,
   existing?: GeminiGenerateResponse['usageMetadata'],
   outputTextLength = 0,
-  thoughtTextLength = 0
+  thoughtTextLength = 0,
+  precomputedPromptTokens?: number
 ): NonNullable<GeminiGenerateResponse['usageMetadata']> {
-  const promptTokenCount = existing?.promptTokenCount ?? estimateTokens(req);
+  const promptTokenCount = existing?.promptTokenCount ?? precomputedPromptTokens ?? estimateTokens(req);
   const candidatesTokenCount =
     existing?.candidatesTokenCount ??
     (outputTextLength > 0 ? Math.max(1, Math.ceil(outputTextLength / 4)) : 0);
   const thoughtsTokenCount =
     existing?.thoughtsTokenCount ??
     (thoughtTextLength > 0 ? Math.ceil(thoughtTextLength / 4) : 0);
+  const cacheCreationTokenCount =
+    typeof existing?.cacheCreationTokenCount === 'number' && existing.cacheCreationTokenCount > 0
+      ? existing.cacheCreationTokenCount
+      : 0;
   const totalTokenCount =
-    existing?.totalTokenCount ?? promptTokenCount + candidatesTokenCount + thoughtsTokenCount;
+    existing?.totalTokenCount ?? promptTokenCount + candidatesTokenCount + thoughtsTokenCount + cacheCreationTokenCount;
   return {
     promptTokenCount,
     candidatesTokenCount,
@@ -500,23 +621,33 @@ function buildUsageMetadata(
     ...(typeof existing?.cachedContentTokenCount === 'number' && existing.cachedContentTokenCount > 0
       ? { cachedContentTokenCount: existing.cachedContentTokenCount }
       : {}),
+    ...(cacheCreationTokenCount > 0 ? { cacheCreationTokenCount } : {}),
   };
 }
 
 function isLocationUnsupportedError(reasonCode?: string, reasonText?: string): boolean {
   if (reasonCode === 'LOCATION_UNSUPPORTED') return true;
   if (!reasonText) return false;
-  return /location[_ ]is[_ ]not[_ ]supported|location[_ ]unsupported/i.test(reasonText);
+  return /\b(?:user\s+)?location[_ ]is[_ ]not[_ ]supported\b|location[_ ]unsupported|\bnot[_ ](?:currently[_ ])?available[_ ]in[_ ]your[_ ](?:country|region|location)\b|\b(?:country|region)[_ ]is[_ ]not[_ ]supported\b|\bunsupported[_ ](?:country|region|location)\b|地区不支持|当前地区不可用|所在地区不受支持/i.test(
+    reasonText
+  );
 }
 
 function getNoRetryHeaders(
   status: number,
   reasonCode?: string,
-  reasonText?: string
+  reasonText?: string,
+  rawError?: string
 ): Record<string, string> | undefined {
-  if (isLocationUnsupportedError(reasonCode, reasonText)) return undefined;
+  if (
+    isLocationUnsupportedError(reasonCode, reasonText) ||
+    isLocationUnsupportedError(reasonCode, rawError)
+  ) {
+    return undefined;
+  }
   if (
     status === 403 ||
+    reasonCode === 'CONTENT_FILTER' ||
     reasonCode === 'VALIDATION_REQUIRED' ||
     reasonCode === 'RESTRICTED' ||
     reasonCode === 'ACCOUNT_DISABLED_REFUSED'
@@ -528,103 +659,163 @@ function getNoRetryHeaders(
 
 function classifyError(err: unknown): {
   status: number;
+  upstreamStatus?: number;
   reasonCode: string;
   reasonText: string;
+  rawError?: string;
   isQuotaError: boolean;
+  isLocalRateLimit: boolean;
+  accountImpact?: AccountImpact;
+  errorSource?: ErrorSource;
+  errorStage?: ErrorStage;
+  exitCode?: number | null;
+  signal?: string | null;
   retryable: boolean;
   retryAfterMs?: number;
 } {
   const message = err instanceof Error ? err.message : String(err);
   if (err instanceof WorkerError) {
-    const status =
-      err.upstreamStatus ??
-      (err.code === 'QUOTA_EXHAUSTED'
-        ? 429
-        : err.code === 'CAPACITY_UNAVAILABLE'
-          ? 503
-          : err.code === 'AUTH_REQUIRED'
-            ? 401
-            : err.code === 'VALIDATION_REQUIRED' ||
-                err.code === 'RESTRICTED' ||
-                (err.code as string) === 'ACCOUNT_DISABLED_REFUSED'
-              ? 403
-              : err.code === 'CANCELLED'
-                ? 499
-                : err.code === 'TIMEOUT'
-                  ? 504
-                  : 502);
-    const isQuotaError = err.code === 'QUOTA_EXHAUSTED' || status === 429;
+    if (isLocalRateLimitError(err)) {
+      const reasonCode = 'LOCAL_RATE_LIMITED';
+      return {
+        status: 503,
+        upstreamStatus: err.upstreamStatus ?? 503,
+        reasonCode,
+        reasonText: formatCleanReasonText(err, reasonCode),
+        rawError: sanitizeDiagnosticText(err.rawError ?? err.message, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN),
+        isQuotaError: false,
+        isLocalRateLimit: true,
+        accountImpact: 'none',
+        errorSource: err.source,
+        errorStage: err.stage,
+        exitCode: err.exitCode,
+        signal: err.signal,
+        retryable: true,
+        retryAfterMs: err.retryAfterMs,
+      };
+    }
+
+    const isContentFilter = err.code === 'CONTENT_FILTER';
+    const isLocationError =
+      isLocationUnsupportedError(err.code, message) ||
+      isLocationUnsupportedError(err.code, err.rawError);
+    const status = isContentFilter
+      ? 400
+      : (err.upstreamStatus ??
+        (err.code === 'QUOTA_EXHAUSTED'
+          ? 429
+          : err.code === 'CAPACITY_UNAVAILABLE'
+            ? 503
+            : err.code === 'AUTH_REQUIRED'
+              ? 401
+              : err.code === 'VALIDATION_REQUIRED' ||
+                  err.code === 'RESTRICTED' ||
+                  (err.code as string) === 'ACCOUNT_DISABLED_REFUSED'
+                ? 403
+                : err.code === 'CANCELLED'
+                  ? 499
+                  : err.code === 'TIMEOUT'
+                    ? 504
+                    : 502));
+    const isQuotaError =
+      err.code === 'QUOTA_EXHAUSTED' || (status === 429 && err.code !== 'SOFT_ERROR');
     // 账号级模型清单拉取失败（CLI 拉不到 availableModels 时报 Unknown model ID）不是"请求本身非法"，
     // 换一个号往往就能成功，因此允许按可重试处理，由调用方决定最多再试几个号。
     const modelSelectionRecoverable =
       err.code === 'MODEL_SELECTION_FAILED' &&
       /unknown model id/i.test(`${message} ${err.rawError ?? ''}`);
     const retryable =
+      !isContentFilter &&
       (err.code !== 'MODEL_SELECTION_FAILED' || modelSelectionRecoverable) &&
-      (isQuotaError ||
-      err.code === 'CAPACITY_UNAVAILABLE' ||
-      err.code === 'AUTH_REQUIRED' ||
-      err.code === 'VALIDATION_REQUIRED' ||
-      err.code === 'RESTRICTED' ||
-      (err.code as string) === 'ACCOUNT_DISABLED_REFUSED' ||
-      err.code === 'SOFT_ERROR' ||
-      err.code === 'TRANSPORT_ERROR' ||
-      err.code === 'TIMEOUT' ||
-      status === 403 ||
-      status === 502 ||
-      status === 503 ||
-      status === 504
-    );
+      (isLocationError ||
+        isQuotaError ||
+        err.code === 'CAPACITY_UNAVAILABLE' ||
+        err.code === 'AUTH_REQUIRED' ||
+        err.code === 'VALIDATION_REQUIRED' ||
+        err.code === 'RESTRICTED' ||
+        (err.code as string) === 'ACCOUNT_DISABLED_REFUSED' ||
+        err.code === 'SOFT_ERROR' ||
+        err.code === 'TRANSPORT_ERROR' ||
+        err.code === 'TIMEOUT' ||
+        status === 403 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504);
+    const reasonCode = isQuotaError
+      ? 'RESOURCE_EXHAUSTED'
+      : err.code === 'CAPACITY_UNAVAILABLE'
+        ? 'UNAVAILABLE'
+        : err.code;
+    const accountImpact = isContentFilter
+      ? 'none'
+      : isLocationError && err.accountImpact === 'account_restricted'
+        ? 'family_short'
+        : err.accountImpact;
     return {
       status,
-      reasonCode: isQuotaError
-        ? 'RESOURCE_EXHAUSTED'
-        : err.code === 'CAPACITY_UNAVAILABLE'
-          ? 'UNAVAILABLE'
-          : err.code,
-      reasonText: message.slice(0, 300),
+      upstreamStatus: status,
+      reasonCode,
+      reasonText: formatCleanReasonText(err, reasonCode),
+      rawError: sanitizeDiagnosticText(err.rawError ?? err.message, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN),
       isQuotaError,
+      isLocalRateLimit: false,
+      accountImpact,
+      errorSource: err.source,
+      errorStage: err.stage,
+      exitCode: err.exitCode,
+      signal: err.signal,
       retryable,
       retryAfterMs: err.retryAfterMs,
     };
   }
-  const lower = message.toLowerCase();
-  const status =
-    (err as { statusCode?: number; status?: number })?.statusCode ??
-    (err as { status?: number })?.status ??
-    (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')
-      ? 429
-      : lower.includes('401') || lower.includes('403') || lower.includes('auth')
-        ? 403
-        : 500);
-
-  const isQuotaError =
-    status === 429 ||
-    lower.includes('quota') ||
-    lower.includes('rate limit') ||
-    lower.includes('resource_exhausted');
-
+  const record = err !== null && typeof err === 'object'
+    ? err as { statusCode?: unknown; status?: unknown }
+    : undefined;
+  // Only HTTP error statuses are valid here; arbitrary status values can break Response construction.
+  const status = [record?.statusCode, record?.status].find((value): value is number =>
+    typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599
+  ) ?? 500;
+  const isQuotaError = status === 429;
   const retryable =
     isQuotaError ||
     status === 502 ||
     status === 503 ||
     status === 504 ||
-    lower.includes('timeout') ||
-    lower.includes('econnreset') ||
-    lower.includes('eof') ||
-    lower.includes('socket hang up') ||
-    lower.includes('terminated') ||
-    lower.includes('epipe') ||
-    lower.includes('etimedout') ||
-    lower.includes('fetch failed');
+    /\b(?:timeout|econnreset|eof|socket hang up|terminated|epipe|etimedout|fetch failed)\b/i.test(message);
 
+  const reasonCode = isQuotaError ? 'RESOURCE_EXHAUSTED' : status === 403 ? 'PERMISSION_DENIED' : 'INTERNAL';
   return {
     status,
-    reasonCode: isQuotaError ? 'RESOURCE_EXHAUSTED' : status === 403 ? 'PERMISSION_DENIED' : 'INTERNAL',
-    reasonText: message.slice(0, 300),
+    upstreamStatus: status,
+    reasonCode,
+    reasonText: formatCleanReasonText(err, reasonCode),
+    rawError: sanitizeDiagnosticText(message, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN),
     isQuotaError,
+    isLocalRateLimit: false,
+    accountImpact: 'none',
+    errorSource: 'unknown',
     retryable,
   };
+}
+
+export function isStatelessGeminiRequest(req: GeminiGenerateRequest): boolean {
+  return (
+    (!req.tools || req.tools.length === 0) &&
+    req.contents?.length === 1 &&
+    (req.contents[0]?.role ?? 'user') === 'user'
+  );
+}
+
+export function mergePhaseTimings(
+  target: PhaseTimingsMs,
+  source?: Partial<PhaseTimingsMs> | null
+): void {
+  if (!source) return;
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) {
+      (target as Record<string, unknown>)[key] = value;
+    }
+  }
 }
 
 export function applyGenerationConfigGuardrails(
@@ -816,6 +1007,15 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
         startedAt,
       });
 
+      const finalizeRequestOnCleanup = () => {
+        eventBus.ensureRequestFinished(
+          requestId,
+          abortController.signal.aborted
+            ? { state: 'cancelled', httpStatus: 499 }
+            : { state: 'failed', httpStatus: 500 }
+        );
+      };
+
       const excludeAccountIds: string[] = [];
       let nonQuotaSwitches = 0;
       let quotaSwitches = 0;
@@ -830,7 +1030,9 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
       let pendingThoughtOnlyAccount: AccountRecord | null = null;
       let sameAccountThoughtRetryUsed = false;
       // 池中真的无号可用时，回最后一个真实失败原因（例如 502 SOFT_ERROR），而不是笼统的 429。
-      let lastClassifiedFailure: { status: number; reasonCode: string; reasonText: string } | null = null;
+      let lastClassifiedFailure: ReturnType<typeof classifyError> | undefined;
+      let cachedIsStateless: boolean | undefined;
+      let cachedEstimatedTokens: number | undefined;
       const cancelRequest = () => {
         if (!cancellationLogged) {
           cancellationLogged = true;
@@ -852,12 +1054,22 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
           let selection: SchedulerSelectResult;
           let sameAccountRetryAccount: AccountRecord | null = null;
           try {
-            selection = await deps.scheduler!.selectAccount({
-              family: model,
-              sessionHash,
-              excludeAccountIds,
-              signal: abortController.signal,
-            });
+            const selectPromise = Promise.resolve(
+              deps.scheduler!.selectAccount({
+                family: model,
+                sessionHash,
+                excludeAccountIds,
+                signal: abortController.signal,
+              })
+            );
+            // Overlap pure local read-only preprocessing with scheduler pacing/settling wait.
+            if (cachedIsStateless === undefined) {
+              cachedIsStateless = isStatelessGeminiRequest(parsedReq);
+            }
+            if (cachedEstimatedTokens === undefined) {
+              cachedEstimatedTokens = estimateTokens(parsedReq);
+            }
+            selection = await selectPromise;
           } catch (err) {
             if (abortController.signal.aborted) return cancelRequest();
             eventBus.finishRequest(requestId, { state: 'failed', httpStatus: 500 });
@@ -919,7 +1131,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
                         getNoRetryHeaders(
                           lastClassifiedFailure.status,
                           lastClassifiedFailure.reasonCode,
-                          lastClassifiedFailure.reasonText
+                          lastClassifiedFailure.reasonText,
+                          lastClassifiedFailure.rawError
                         )
                       ),
                     };
@@ -950,7 +1163,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
                   getNoRetryHeaders(
                     lastClassifiedFailure.status,
                     lastClassifiedFailure.reasonCode,
-                    lastClassifiedFailure.reasonText
+                    lastClassifiedFailure.reasonText,
+                    lastClassifiedFailure.rawError
                   )
                 ),
               };
@@ -959,7 +1173,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
                 const noRetryHeaders = getNoRetryHeaders(
                   lastClassifiedFailure.status,
                   lastClassifiedFailure.reasonCode,
-                  lastClassifiedFailure.reasonText
+                  lastClassifiedFailure.reasonText,
+                  lastClassifiedFailure.rawError
                 );
                 if (noRetryHeaders) {
                   eventBus.finishRequest(requestId, { state: 'failed', httpStatus: lastClassifiedFailure.status });
@@ -979,15 +1194,30 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
               const nextRetryAfter = Math.min(selection.retryAfterSeconds ?? Infinity, attemptedRetryAfter);
               const retryAfter = Number.isFinite(nextRetryAfter) ? nextRetryAfter : 60;
               if (
-                lastClassifiedFailure?.status === 503 ||
-                lastClassifiedFailure?.reasonCode === 'UNAVAILABLE'
+                lastClassifiedFailure &&
+                !lastClassifiedFailure.isQuotaError &&
+                (lastClassifiedFailure.status === 503 || lastClassifiedFailure.reasonCode === 'UNAVAILABLE')
               ) {
+                const terminalStatus = lastClassifiedFailure.reasonCode === 'LOCAL_RATE_LIMITED'
+                  ? 'LOCAL_RATE_LIMITED'
+                  : 'UNAVAILABLE';
                 eventBus.finishRequest(requestId, { state: 'failed', httpStatus: 503 });
                 return {
                   errorResponse: jsonError(
                     503,
                     lastClassifiedFailure.reasonText || 'Upstream model capacity unavailable across all accounts',
-                    'UNAVAILABLE',
+                    terminalStatus,
+                    { 'Retry-After': String(retryAfter) }
+                  ),
+                };
+              }
+              if (lastClassifiedFailure && !lastClassifiedFailure.isQuotaError && lastClassifiedFailure.status >= 500) {
+                eventBus.finishRequest(requestId, { state: 'failed', httpStatus: lastClassifiedFailure.status });
+                return {
+                  errorResponse: jsonError(
+                    lastClassifiedFailure.status,
+                    lastClassifiedFailure.reasonText || 'Upstream request failed across all accounts',
+                    lastClassifiedFailure.reasonCode,
                     { 'Retry-After': String(retryAfter) }
                   ),
                 };
@@ -1006,6 +1236,12 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
 
           const account = selection.account ?? sameAccountRetryAccount!;
           const releaseLease = selection.release;
+          if (!(await ensureAccountModelOffer(account, model))) {
+            releaseLease?.();
+            eventBus.finishRequest(requestId, { state: 'failed', httpStatus: 503 });
+            return { errorResponse: jsonError(503, `Model '${model}' is missing from account '${account.id}' offer after refresh`, 'MODEL_OFFER_STALE') };
+          }
+          if (abortController.signal.aborted) { releaseLease?.(); return cancelRequest(); }
           const onWorkerAcquired = selection.onWorkerAcquired;
           selectedAccountLabel = account.label || account.id;
           if (!excludeAccountIds.includes(account.id)) {
@@ -1013,15 +1249,14 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
           }
           const phaseTimingsMs: PhaseTimingsMs = {
             queue: Date.now() - queueStart,
+            ...(selection.pacingPlannedMs !== undefined ? { pacingPlannedMs: selection.pacingPlannedMs } : {}),
+            ...(selection.pacingActualMs !== undefined ? { pacingActualMs: selection.pacingActualMs } : {}),
           };
 
           let worker: WorkerHandle | null = null;
           const acquireStart = Date.now();
           try {
-            const isStateless =
-              (!parsedReq.tools || parsedReq.tools.length === 0) &&
-              parsedReq.contents?.length === 1 &&
-              (parsedReq.contents[0]?.role ?? 'user') === 'user';
+            const isStateless = (cachedIsStateless ??= isStatelessGeminiRequest(parsedReq));
             worker = await deps.workerPool!.acquire({
               account,
               sessionHash,
@@ -1050,28 +1285,28 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
               },
             });
 
-            if (abortController.signal.aborted) return cancelRequest();
-
             phaseTimingsMs.total = Date.now() - queueStart;
-            if (response.timings) {
-              Object.assign(phaseTimingsMs, response.timings);
-            }
+            mergePhaseTimings(phaseTimingsMs, response.timings);
+            if (abortController.signal.aborted) return cancelRequest();
 
             const attempt: RequestAttempt = {
               index: attemptIndex++,
               accountId: account.id,
               accountLabel: account.label,
+              ...(worker.engine ? { engine: worker.engine } : {}),
               requestedModel,
               ...response.modelSelection,
               outcome: 'success',
               upstreamStatus: 200,
               phaseTimingsMs,
             };
-            const inputTokens = response.usageMetadata?.promptTokenCount ?? estimateTokens(parsedReq);
-            const cachedTokens = typeof response.cachedTokens === 'number'
+            const inputTokens =
+              response.usageMetadata?.promptTokenCount ?? (cachedEstimatedTokens ??= estimateTokens(parsedReq));
+            const reportedCachedTokens = response.cachedTokens ?? response.usageMetadata?.cachedContentTokenCount;
+            const cachedTokens = typeof reportedCachedTokens === 'number'
               ? Math.max(0, Math.min(
-                  Number.isFinite(response.cachedTokens) ? response.cachedTokens : 0,
-                  inputTokens ?? response.cachedTokens,
+                  Number.isFinite(reportedCachedTokens) ? reportedCachedTokens : 0,
+                  inputTokens,
                 ))
               : undefined;
 
@@ -1094,7 +1329,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
               state: 'completed',
               httpStatus: 200,
               inputTokens,
-              outputTokens: response.usageMetadata?.candidatesTokenCount,
+              outputTokens: (response.usageMetadata?.candidatesTokenCount ?? 0) + (response.usageMetadata?.thoughtsTokenCount ?? 0),
               cacheHit: typeof response.cacheHit === 'boolean' ? response.cacheHit : undefined,
               cachedTokens,
             });
@@ -1103,34 +1338,46 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
           } catch (err) {
             phaseTimingsMs.total = Date.now() - queueStart;
             const workerError = err instanceof WorkerError ? err : undefined;
-            if (workerError?.timings) Object.assign(phaseTimingsMs, workerError.timings);
+            const errTimings =
+              workerError?.timings ??
+              (err && typeof err === 'object' && 'timings' in err
+                ? (err as { timings?: Partial<PhaseTimingsMs> }).timings
+                : undefined);
+            mergePhaseTimings(phaseTimingsMs, errTimings);
             const classified = classifyError(err);
-            lastClassifiedFailure = {
-              status: classified.status,
-              reasonCode: classified.reasonCode,
-              reasonText: classified.reasonText,
-            };
+            lastClassifiedFailure = classified;
             const attempt: RequestAttempt = {
               index: attemptIndex++,
               accountId: account.id,
               accountLabel: account.label,
+              engine: worker?.engine ?? workerError?.engine,
               requestedModel,
               ...workerError?.modelSelection,
               outcome: abortController.signal.aborted ? 'cancelled' : 'failed',
-              upstreamStatus: classified.status,
+              upstreamStatus: classified.upstreamStatus ?? classified.status,
               reasonCode: classified.reasonCode,
               reasonText: classified.reasonText,
-              rawError: workerError?.rawError ?? (err instanceof Error ? err.stack ?? err.message : String(err)),
+              errorSource: classified.errorSource,
+              errorStage: classified.errorStage,
+              exitCode: classified.exitCode,
+              signal: classified.signal,
+              rawError: classified.rawError,
               phaseTimingsMs,
             };
             eventBus.recordAttempt(requestId, attempt);
 
+            if (abortController.signal.aborted || classified.reasonCode === 'CANCELLED') {
+              return cancelRequest();
+            }
+
             if (
-              classified.status === 429 ||
-              classified.status === 403 ||
-              classified.reasonCode === 'VALIDATION_REQUIRED' ||
-              classified.reasonCode === 'RESTRICTED' ||
-              classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED'
+              !classified.isLocalRateLimit &&
+              classified.accountImpact !== 'none' &&
+              (classified.status === 429 ||
+                classified.status === 403 ||
+                classified.reasonCode === 'VALIDATION_REQUIRED' ||
+                classified.reasonCode === 'RESTRICTED' ||
+                classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED')
             ) {
               deps.scheduler!.abandonSession?.(sessionHash, model);
             }
@@ -1138,12 +1385,9 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
             const noRetryHeaders = getNoRetryHeaders(
               classified.status,
               classified.reasonCode,
-              classified.reasonText
+              classified.reasonText,
+              classified.rawError
             );
-
-            if (abortController.signal.aborted || classified.reasonCode === 'CANCELLED') {
-              return cancelRequest();
-            }
             if (classified.reasonCode === 'MODEL_SELECTION_FAILED' && !classified.retryable) {
               eventBus.finishRequest(requestId, { state: 'failed', httpStatus: classified.status });
               return {
@@ -1172,22 +1416,27 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
             }
 
             // (c) 纯思考/空响应：换号优先；真到无号可换时用它做 1 次同号重建重试。
-            if (
-              workerError?.rawError === 'EMPTY_OR_THOUGHT_ONLY_RESPONSE' &&
-              !sameAccountThoughtRetryUsed
-            ) {
+            if (isEmptyOrThoughtOnlyError(err) && !sameAccountThoughtRetryUsed) {
               pendingThoughtOnlyAccount = account;
             }
 
-            const failResult = deps.scheduler!.reportFailure?.({
-              accountId: account.id,
-              family: model,
-              status: classified.status,
-              reasonCode: classified.reasonCode,
-              errorMessage: classified.reasonText,
-              isQuotaError: classified.isQuotaError,
-              retryAfterMs: classified.retryAfterMs,
-            });
+            const failResult =
+              !classified.isLocalRateLimit && classified.accountImpact !== 'none'
+                ? deps.scheduler!.reportFailure?.({
+                    accountId: account.id,
+                    family: model,
+                    status: classified.status,
+                    reasonCode: classified.reasonCode,
+                    errorMessage: classified.reasonText,
+                    rawError: classified.rawError,
+                    isQuotaError: classified.isQuotaError,
+                    isLocalRateLimit: classified.isLocalRateLimit,
+                    accountImpact: classified.accountImpact,
+                    errorSource: classified.errorSource,
+                    errorStage: classified.errorStage,
+                    retryAfterMs: classified.retryAfterMs,
+                  })
+                : undefined;
             if (failResult?.retryAfterSeconds !== undefined) {
               const retryAt = Date.now() + failResult.retryAfterSeconds * 1000;
               earliestRetryAt = Math.min(earliestRetryAt ?? Infinity, retryAt);
@@ -1227,20 +1476,21 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
             }
 
             const isAccountFailoverError =
-              classified.isQuotaError ||
-              classified.status === 401 ||
-              classified.status === 402 ||
-              classified.status === 403 ||
-              classified.status === 429 ||
-              classified.reasonCode === 'QUOTA_EXHAUSTED' ||
-              classified.reasonCode === 'RESOURCE_EXHAUSTED' ||
-              classified.reasonCode === 'AUTH_REQUIRED' ||
-              classified.reasonCode === 'RESTRICTED' ||
-              classified.reasonCode === 'VALIDATION_REQUIRED' ||
-              classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED';
+              !classified.isLocalRateLimit &&
+              (classified.isQuotaError ||
+                classified.status === 401 ||
+                classified.status === 402 ||
+                classified.status === 403 ||
+                classified.status === 429 ||
+                classified.reasonCode === 'QUOTA_EXHAUSTED' ||
+                classified.reasonCode === 'RESOURCE_EXHAUSTED' ||
+                classified.reasonCode === 'AUTH_REQUIRED' ||
+                classified.reasonCode === 'RESTRICTED' ||
+                classified.reasonCode === 'VALIDATION_REQUIRED' ||
+                classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED');
 
             const getQuotaRetryHeaders = (): Record<string, string> | undefined => {
-              if (classified.status !== 429 && !classified.isQuotaError) {
+              if (classified.isLocalRateLimit || (classified.status !== 429 && !classified.isQuotaError)) {
                 return undefined;
               }
               const seconds =
@@ -1270,7 +1520,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
               };
             }
 
-            if (classified.isQuotaError) {
+            if (!classified.isLocalRateLimit && classified.isQuotaError) {
               quotaSwitches += 1;
               if (quotaSwitches > config.maxQuotaAccountSwitches) {
                 const retryHeaders =
@@ -1302,10 +1552,13 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
               }
             }
           } finally {
-            if (worker) {
-              deps.workerPool!.release(worker);
+            try {
+              if (worker) {
+                deps.workerPool!.release(worker);
+              }
+            } finally {
+              releaseLease?.();
             }
-            releaseLease?.();
           }
         }
       };
@@ -1320,7 +1573,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
             parsedReq,
             resp.usageMetadata,
             outputTextLength,
-            thoughtTextLength
+            thoughtTextLength,
+            cachedEstimatedTokens
           );
           return Response.json(resp, {
             headers: {
@@ -1331,6 +1585,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
             },
           });
         } finally {
+          finalizeRequestOnCleanup();
           inFlight.delete(requestId);
           req.signal?.removeEventListener('abort', onReqAbort);
         }
@@ -1484,7 +1739,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
               index: 0,
             },
           ],
-          usageMetadata: buildUsageMetadata(parsedReq, undefined, outputTextLength, thoughtTextLength),
+          usageMetadata: buildUsageMetadata(parsedReq, undefined, outputTextLength, thoughtTextLength, cachedEstimatedTokens),
         };
         if (altSse) {
           // 先发 Gemini 终止帧，再发显式错误事件。
@@ -1580,6 +1835,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
           executionFinished = true;
           executionError = err;
           clearEarlyReleaseTimer();
+          finalizeRequestOnCleanup();
           if (!firstSettled) {
             firstSettled = true;
             if (earlyReleased) {
@@ -1658,7 +1914,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
                     parsedReq,
                     undefined,
                     outputTextLength,
-                    thoughtTextLength
+                    thoughtTextLength,
+                    cachedEstimatedTokens
                   ),
                 });
               } else if (!sentAnyChunk) {
@@ -1674,7 +1931,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
                   parsedReq,
                   fullResp.usageMetadata,
                   fullLengths.outputTextLength,
-                  fullLengths.thoughtTextLength
+                  fullLengths.thoughtTextLength,
+                  cachedEstimatedTokens
                 );
                 if (fullResp.candidates?.[0] && !fullResp.candidates[0].finishReason) {
                   fullResp.candidates[0].finishReason = 'STOP';
@@ -1693,7 +1951,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
                     parsedReq,
                     executionResult.response.usageMetadata,
                     outputTextLength,
-                    thoughtTextLength
+                    thoughtTextLength,
+                    cachedEstimatedTokens
                   ),
                 });
               }
@@ -1717,7 +1976,8 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
                     parsedReq,
                     undefined,
                     outputTextLength,
-                    thoughtTextLength
+                    thoughtTextLength,
+                    cachedEstimatedTokens
                   ),
                 });
               } else if (!sentAnyChunk) {
@@ -1732,6 +1992,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
               clearInterval(keepaliveTimer);
               keepaliveTimer = null;
             }
+            finalizeRequestOnCleanup();
             inFlight.delete(requestId);
             req.signal?.removeEventListener('abort', onReqAbort);
             if (!streamClosed) {
@@ -1763,6 +2024,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
           keepaliveTimer = null;
         }
         abortController.abort();
+        finalizeRequestOnCleanup();
         inFlight.delete(requestId);
         req.signal?.removeEventListener('abort', onReqAbort);
       }
@@ -1771,6 +2033,7 @@ export function createGeminiHandler(deps: GeminiHandlerDeps = {}) {
       clearEarlyReleaseTimer();
       abortController.signal.removeEventListener('abort', onFirstAbort);
       if (!firstOutcome.ok) {
+        finalizeRequestOnCleanup();
         inFlight.delete(requestId);
         req.signal?.removeEventListener('abort', onReqAbort);
         return firstOutcome.errorResponse;

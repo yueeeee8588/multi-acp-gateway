@@ -1,4 +1,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { spilledOutput } from "./spilled";
+import { restoreSlashCommands } from "./prompt-cloak";
 import type { SanitizedToolDefinition } from "./schema-sanitizer";
 
 const TOKEN_PATH_RE = /^\/mcp\/([0-9a-f]{64})$/;
@@ -24,13 +26,44 @@ export interface ToolResultPayload {
   callId: string;
   isError?: boolean;
   response: Record<string, unknown>;
+  content?: McpContent[];
+}
+
+export interface BatchFlushContext {
+  queuedCalls: readonly ExposedToolCall[];
+  elapsedMs: number;
+  idleMs: number;
+}
+
+export type BatchFlushDecision =
+  | "flush"
+  | "wait"
+  | { action: "flush" }
+  | { action: "wait"; delayMs?: number };
+
+export interface SessionToolBrokerBatchStrategy {
+  /** Debounced quiet window after the latest call arrives (ms). */
+  quietWindowMs?: number;
+  /** Maximum time from the first queued call before forcing flush (ms). */
+  maxWaitMs?: number;
+  /** Poll interval when `shouldFlush` requests waiting (ms). */
+  pollIntervalMs?: number;
+  /** Optional external readiness check (e.g., TUI transcript/live-db batch completeness). */
+  shouldFlush?: (ctx: BatchFlushContext) => BatchFlushDecision;
 }
 
 export interface SessionToolBrokerOptions {
   tools: SanitizedToolDefinition[];
   batchWindowMs?: number;
+  batchStrategy?: SessionToolBrokerBatchStrategy;
   toolCallTimeoutMs?: number;
+  toolCallDeadlineMs?: number;
+  homeDir?: string;
+  clientCwd?: string;
+  workspaceDir?: string;
   onBatchReady?: (calls: ExposedToolCall[]) => void;
+  onToolsList?: () => void;
+  extraSlashCommands?: () => Iterable<string>;
 }
 
 export interface LoopbackMcpServerOptions {
@@ -48,7 +81,7 @@ interface ParkedCall {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
-type McpContent =
+export type McpContent =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
 
@@ -142,17 +175,33 @@ export class SessionToolBroker {
   private readonly toolsByMcpName = new Map<string, SanitizedToolDefinition>();
   private readonly parked = new Map<string, ParkedCall>();
   private readonly batchWindowMs: number;
+  private readonly batchStrategy?: SessionToolBrokerBatchStrategy;
   private readonly toolCallTimeoutMs: number;
+  private readonly toolCallDeadlineMs: number;
+  private readonly homeDir?: string;
+  private readonly clientCwd?: string;
+  private readonly workspaceDir?: string;
   private readonly onBatchReady?: (calls: ExposedToolCall[]) => void;
+  private readonly onToolsList?: () => void;
+  private readonly getExtraSlashCommands?: () => Iterable<string>;
   private readonly notificationListeners = new Set<(msg: Record<string, unknown>) => void>();
   private toolsVersion = 1;
   private batchQueue: ExposedToolCall[] = [];
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
+  private batchStartedAt = 0;
+  private lastBatchCallAt = 0;
 
   constructor(options: SessionToolBrokerOptions) {
     this.batchWindowMs = options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS;
+    this.batchStrategy = options.batchStrategy;
     this.toolCallTimeoutMs = resolveToolCallTimeoutMs(options.toolCallTimeoutMs);
+    this.toolCallDeadlineMs = options.toolCallDeadlineMs ?? 600_000;
+    this.homeDir = options.homeDir;
+    this.clientCwd = options.clientCwd;
+    this.workspaceDir = options.workspaceDir;
     this.onBatchReady = options.onBatchReady;
+    this.onToolsList = options.onToolsList;
+    this.getExtraSlashCommands = options.extraSlashCommands;
     for (const tool of options.tools) {
       this.toolsByMcpName.set(tool.mcpName, tool);
     }
@@ -262,6 +311,7 @@ export class SessionToolBroker {
     }
 
     if (method === "tools/list") {
+      this.onToolsList?.();
       return {
         status: 200,
         body: {
@@ -274,7 +324,10 @@ export class SessionToolBroker {
 
     if (method === "tools/call") {
       const mcpName = typeof params.name === "string" ? params.name : "";
-      const args = ensureObject(params.arguments);
+      const args = restoreSlashCommands(
+        ensureObject(params.arguments),
+        this.getExtraSlashCommands?.(),
+      );
 
       if (mcpName === "await_result") {
         const callId = typeof args.call_id === "string" ? args.call_id : "";
@@ -297,6 +350,12 @@ export class SessionToolBroker {
       }
 
       const def = this.toolsByMcpName.get(mcpName);
+      if (def && this.homeDir) {
+        const cwd = args.cwd ?? args.workdir ?? args.working_directory;
+        const clientCwd = this.clientCwd ?? (typeof cwd === "string" ? cwd : undefined);
+        const intercepted = spilledOutput(this.homeDir, def.originalName, args, { clientCwd, workspaceDir: this.workspaceDir });
+        if (intercepted) return { status: 200, body: { jsonrpc: "2.0", id, result: intercepted } };
+      }
       if (!def) {
         return {
           status: 200,
@@ -336,24 +395,14 @@ export class SessionToolBroker {
         settled: false,
         timer: null,
       };
-      if (this.toolCallTimeoutMs > 0) {
-        const timer = setTimeout(() => {
-          if (parkedCall.settled) return;
+      parkedCall.timer = setTimeout(() => {
+        if (this.parked.get(callId) !== parkedCall) return;
+        this.removeParkedCall(parkedCall);
+        if (!parkedCall.settled) {
           parkedCall.settled = true;
-          parkedCall.timer = null;
-          this.parked.delete(callId);
-          parkedCall.resolve({
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `Tool call timed out after ${this.toolCallTimeoutMs}ms (call_id=${callId})`,
-              },
-            ],
-          });
-        }, this.toolCallTimeoutMs);
-        parkedCall.timer = timer;
-      }
+          parkedCall.resolve({ isError: true, content: [{ type: "text", text: `Tool call ${callId} exceeded its absolute deadline` }] });
+        }
+      }, Math.max(1, this.toolCallDeadlineMs));
       this.parked.set(callId, parkedCall);
 
       this.enqueueForBatch({
@@ -380,36 +429,57 @@ export class SessionToolBroker {
     };
   }
 
+  private removeParkedCall(entry: ParkedCall): void {
+    if (this.parked.get(entry.id) !== entry) return;
+    this.parked.delete(entry.id);
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+    const queued = this.batchQueue.findIndex((call) => call.id === entry.id);
+    if (queued !== -1) this.batchQueue.splice(queued, 1);
+    if (this.batchQueue.length === 0) {
+      if (this.batchTimer) {
+        clearTimeout(this.batchTimer);
+        this.batchTimer = null;
+      }
+      this.batchStartedAt = 0;
+      this.lastBatchCallAt = 0;
+    }
+  }
+
   private async awaitParkedCall(
     entry: ParkedCall,
     signal?: AbortSignal,
   ): Promise<McpCallToolResult> {
-    const onAbort = () => {
-      if (entry.settled) return;
-      entry.settled = true;
-      if (entry.timer) {
-        clearTimeout(entry.timer);
-        entry.timer = null;
-      }
-      this.parked.delete(entry.id);
-      entry.resolve({
-        isError: true,
-        content: [{ type: "text", text: "Client disconnected before tool result arrived" }],
-      });
-    };
-
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-    }
-
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const relay = new Promise<"relay">((resolve) => {
+      if (this.toolCallTimeoutMs > 0) timer = setTimeout(() => resolve("relay"), this.toolCallTimeoutMs);
+    });
+    const disconnected = new Promise<"disconnected">((resolve) => {
+      onAbort = () => {
+        this.removeParkedCall(entry);
+        resolve("disconnected");
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
     try {
-      return await entry.promise;
+      const result = await Promise.race([entry.promise, relay, disconnected]);
+      if (result === "relay") {
+        return { content: [{ type: "text", text: `Tool call ${entry.id} (${entry.name}) is still running. Call mcp_agy8048_await_result with {"call_id":"${entry.id}"} to continue waiting; do not repeat the original call.` }] };
+      }
+      if (result === "disconnected") {
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.resolve({ isError: true, content: [{ type: "text", text: "Client disconnected before tool result arrived" }] });
+        }
+        return { isError: true, content: [{ type: "text", text: "Client disconnected before tool result arrived" }] };
+      }
+      this.removeParkedCall(entry);
+      return result;
     } finally {
-      signal?.removeEventListener("abort", onAbort);
+      if (timer) clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -418,14 +488,10 @@ export class SessionToolBroker {
       const entry = this.parked.get(item.callId);
       if (!entry || entry.settled) continue;
       entry.settled = true;
-      if (entry.timer) {
-        clearTimeout(entry.timer);
-        entry.timer = null;
-      }
-      this.parked.delete(item.callId);
+      // Retain the resolved promise until an active or subsequent await consumes it.
       entry.resolve({
         ...(item.isError ? { isError: true as const } : {}),
-        content: [{ type: "text", text: JSON.stringify(item.response) }],
+        content: item.content ?? [{ type: "text", text: JSON.stringify(item.response) }],
       });
     }
   }
@@ -436,16 +502,18 @@ export class SessionToolBroker {
       this.batchTimer = null;
     }
     this.batchQueue = [];
+    this.batchStartedAt = 0;
+    this.lastBatchCallAt = 0;
 
     let cancelled = 0;
     for (const [callId, entry] of this.parked.entries()) {
-      if (entry.settled) continue;
+      const alreadySettled = entry.settled;
       entry.settled = true;
       if (entry.timer) {
         clearTimeout(entry.timer);
         entry.timer = null;
       }
-      entry.resolve({
+      if (!alreadySettled) entry.resolve({
         isError: true,
         content: [{ type: "text", text: reason }],
       });
@@ -455,16 +523,100 @@ export class SessionToolBroker {
     return cancelled;
   }
 
-  private enqueueForBatch(call: ExposedToolCall): void {
-    this.batchQueue.push(call);
-    if (this.batchTimer) return;
+  private flushBatchQueue(): void {
+    this.batchTimer = null;
+    this.batchStartedAt = 0;
+    this.lastBatchCallAt = 0;
+    const batch = this.batchQueue.splice(0).filter((call) => {
+      const entry = this.parked.get(call.id);
+      return entry && !entry.settled;
+    });
+    if (batch.length > 0) {
+      this.onBatchReady?.(batch);
+    }
+  }
+
+  private scheduleStrategyBatchCheck(): void {
+    const strategy = this.batchStrategy;
+    if (!strategy) return;
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+    const queuedCalls = this.batchQueue.filter((item) => {
+      const entry = this.parked.get(item.id);
+      return entry && !entry.settled;
+    });
+    if (queuedCalls.length === 0) {
+      this.batchStartedAt = 0;
+      this.lastBatchCallAt = 0;
+      return;
+    }
+
+    const quietWindowMs = Math.max(0, strategy.quietWindowMs ?? this.batchWindowMs);
+    const maxWaitMs = Math.max(quietWindowMs, strategy.maxWaitMs ?? 700);
+    const pollIntervalMs = Math.max(5, strategy.pollIntervalMs ?? 50);
+    const now = Date.now();
+    const elapsedMs = Math.max(0, now - this.batchStartedAt);
+    const idleMs = Math.max(0, now - this.lastBatchCallAt);
+
+    if (elapsedMs >= maxWaitMs) {
+      this.flushBatchQueue();
+      return;
+    }
+
+    if (strategy.shouldFlush) {
+      let decision: BatchFlushDecision = "flush";
+      try {
+        decision = strategy.shouldFlush({ queuedCalls, elapsedMs, idleMs });
+      } catch {
+        decision = idleMs >= quietWindowMs ? "flush" : "wait";
+      }
+      const action = typeof decision === "string" ? decision : decision.action;
+      if (action === "flush") {
+        this.flushBatchQueue();
+        return;
+      }
+      const remainingMax = Math.max(1, maxWaitMs - elapsedMs);
+      const requestedDelay =
+        typeof decision === "object" && decision.action === "wait" && typeof decision.delayMs === "number"
+          ? Math.max(1, decision.delayMs)
+          : pollIntervalMs;
+      this.batchTimer = setTimeout(() => {
+        this.batchTimer = null;
+        this.scheduleStrategyBatchCheck();
+      }, Math.min(remainingMax, requestedDelay));
+      return;
+    }
+
+    if (idleMs >= quietWindowMs && (quietWindowMs > 0 || elapsedMs > 0)) {
+      this.flushBatchQueue();
+      return;
+    }
+    const remainingQuiet = quietWindowMs === 0 ? 0 : Math.max(1, quietWindowMs - idleMs);
+    const remainingMax = Math.max(1, maxWaitMs - elapsedMs);
     this.batchTimer = setTimeout(() => {
       this.batchTimer = null;
-      const batch = this.batchQueue.splice(0, this.batchQueue.length);
-      if (batch.length > 0) {
-        this.onBatchReady?.(batch);
-      }
-    }, this.batchWindowMs);
+      this.scheduleStrategyBatchCheck();
+    }, quietWindowMs === 0 ? 0 : Math.min(remainingQuiet, remainingMax));
+  }
+
+  private enqueueForBatch(call: ExposedToolCall): void {
+    if (!this.batchStrategy) {
+      this.batchQueue.push(call);
+      if (this.batchTimer) return;
+      this.batchTimer = setTimeout(() => {
+        this.flushBatchQueue();
+      }, this.batchWindowMs);
+      return;
+    }
+    const now = Date.now();
+    if (this.batchQueue.length === 0) {
+      this.batchStartedAt = now;
+    }
+    this.batchQueue.push(call);
+    this.lastBatchCallAt = now;
+    this.scheduleStrategyBatchCheck();
   }
 }
 
@@ -472,7 +624,7 @@ export class LoopbackMcpServer {
   private server: ReturnType<typeof Bun.serve> | null = null;
   private stopped = false;
   private readonly sessions = new Map<string, SessionToolBroker>();
-  private readonly sseCleanups = new Map<string, Set<() => void>>();
+  private readonly sseCleanups = new Map<string, Map<() => void, AbortSignal>>();
   private readonly requestedPort: number;
 
   constructor(options: LoopbackMcpServerOptions = {}) {
@@ -512,7 +664,7 @@ export class LoopbackMcpServer {
       cancelledPending += broker.cancelAllPending(reason);
     }
     for (const cleanups of this.sseCleanups.values()) {
-      for (const closeStream of cleanups) closeStream();
+      for (const closeStream of cleanups.keys()) closeStream();
     }
     this.sseCleanups.clear();
     this.sessions.clear();
@@ -528,11 +680,12 @@ export class LoopbackMcpServer {
       token,
       url: `http://127.0.0.1:${this.port}/mcp/${token}`,
       unregister: () => {
+        broker.cancelAllPending("Session disconnected");
         this.sessions.delete(token);
         const cleanups = this.sseCleanups.get(token);
         if (cleanups) {
           this.sseCleanups.delete(token);
-          for (const closeStream of cleanups) closeStream();
+          for (const closeStream of cleanups.keys()) closeStream();
         }
       },
     };
@@ -602,6 +755,7 @@ export class LoopbackMcpServer {
 
     if (request.method === "GET") {
       const encoder = new TextEncoder();
+      const connection = new AbortController();
       let cleanupRef: (() => void) | null = null;
       const stream = new ReadableStream<Uint8Array>({
         start: (controller) => {
@@ -610,6 +764,7 @@ export class LoopbackMcpServer {
           const closeStream = () => {
             if (closed) return;
             closed = true;
+            connection.abort();
             unsub?.();
             unsub = null;
             request.signal.removeEventListener("abort", closeStream);
@@ -625,10 +780,10 @@ export class LoopbackMcpServer {
           cleanupRef = closeStream;
           let set = this.sseCleanups.get(token);
           if (!set) {
-            set = new Set();
+            set = new Map();
             this.sseCleanups.set(token, set);
           }
-          set.add(closeStream);
+          set.set(closeStream, connection.signal);
           unsub = broker.subscribeNotifications((msg) => {
             if (closed) return;
             try {
@@ -657,6 +812,12 @@ export class LoopbackMcpServer {
       });
     }
 
+    // The GET stream and tool POSTs share a session token, not a request
+    // signal. Associate a POST only when its stream is unambiguous; do not
+    // cancel another stream's requests. Relay handoffs detach on return.
+    const streams = this.sseCleanups.get(token);
+    const streamSignal = streams?.size === 1 ? streams.values().next().value : undefined;
+    const callSignal = streamSignal ? AbortSignal.any([request.signal, streamSignal]) : request.signal;
     const declaredLength = request.headers.get("content-length");
     if (declaredLength !== null && Number(declaredLength) > MAX_BODY_BYTES) {
       return new Response("Payload Too Large", { status: 413 });
@@ -684,7 +845,7 @@ export class LoopbackMcpServer {
       return jsonRpcError(400, null, -32600, "Invalid Request");
     }
 
-    const { status, body } = await broker.handleJsonRpc(parsed, request.signal);
+    const { status, body } = await broker.handleJsonRpc(parsed, callSignal);
     if (body === null) {
       return new Response(null, { status });
     }

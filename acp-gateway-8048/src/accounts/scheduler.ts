@@ -4,6 +4,7 @@ import path from "node:path";
 import { getConfig } from "../config/settings";
 import { store, type GatewayStore } from "../db/store";
 import { eventBus } from "../logs/events";
+import type { AccountImpact, ErrorSource, ErrorStage } from "../engine/errors";
 import type { AccountRecord, CooldownRecord, RoutingStrategy } from "../types";
 import { matchesModelAccessRule, resolveModelAccountBinding } from './model-binding';
 import { hasFlagshipModelAccess } from "./quota";
@@ -153,6 +154,10 @@ export interface FailureRecordOptions {
   upstreamStatus?: number;
   retryAfterMs?: number;
   rawError?: string;
+  accountImpact?: AccountImpact;
+  isLocalRateLimit?: boolean;
+  errorSource?: ErrorSource;
+  errorStage?: ErrorStage;
 }
 
 export interface AccountSchedulerOptions {
@@ -166,6 +171,8 @@ export interface AccountLeaseResult {
   account: AccountRecord;
   release: () => void;
   onWorkerAcquired: () => void;
+  pacingPlannedMs?: number;
+  pacingActualMs?: number;
 }
 
 export class AccountScheduler {
@@ -579,6 +586,13 @@ export class AccountScheduler {
     model: string,
     opts: FailureRecordOptions = {},
   ): number | undefined {
+    if (
+      opts.accountImpact === "none" ||
+      opts.isLocalRateLimit ||
+      opts.reasonCode === "LOCAL_RATE_LIMITED"
+    ) {
+      return;
+    }
     const now = Date.now();
     const family = normalizeModelFamily(model);
     const retryAfterMs = opts.retryAfterMs;
@@ -712,9 +726,12 @@ export class AccountScheduler {
 
     // 区分「配额/限流」与「非配额瞬时错误」，避免把健康账号误杀进长冷却。
     const isQuotaError =
-      opts.upstreamStatus === 429 ||
-      opts.reasonCode === "RESOURCE_EXHAUSTED" ||
-      opts.reasonCode === "QUOTA_EXHAUSTED";
+      !opts.isLocalRateLimit &&
+      (opts.reasonCode === "RESOURCE_EXHAUSTED" ||
+        opts.reasonCode === "QUOTA_EXHAUSTED" ||
+        (opts.upstreamStatus === 429 &&
+          opts.reasonCode !== "SOFT_ERROR" &&
+          opts.reasonCode !== "LOCAL_RATE_LIMITED"));
 
     const existingList = this.dbStore.listCooldowns(0);
     const existing = existingList.find(
@@ -990,16 +1007,25 @@ export class AccountScheduler {
             const lease = shouldReserve
               ? this.createLease(boundAccount.id)
               : { release: () => {}, onWorkerAcquired: () => {} };
+            let pacingPlannedMs: number | undefined;
+            let pacingActualMs: number | undefined;
             try {
               await this.awaitCacheSettling(boundAccount.id, sessionKey, signal);
               if (shouldReserve) {
-                await this.awaitDispatchPacing(boundAccount.id, boundAccount.exitIp, signal);
+                const pacingStart = performance.now();
+                pacingPlannedMs = await this.awaitDispatchPacing(boundAccount.id, boundAccount.exitIp, signal);
+                pacingActualMs = Math.round((performance.now() - pacingStart) * 100) / 100;
               }
             } catch (err) {
               lease.release();
               throw err;
             }
-            return { account: boundAccount, ...lease };
+            return {
+              account: boundAccount,
+              ...lease,
+              ...(pacingPlannedMs !== undefined ? { pacingPlannedMs } : {}),
+              ...(pacingActualMs !== undefined ? { pacingActualMs } : {}),
+            };
           }
           const usePoolOutsideBinding = binding?.mode === 'priority' && priorityAvailable.length === 0 &&
             available.length > 0 && bindingIds.has(boundAccount.id);
@@ -1033,7 +1059,7 @@ export class AccountScheduler {
 
       if (fallbackAccountId && binding?.mode !== 'priority' && this.isWorkerSpawnRateLimited(fallbackAccountId, spawnNow)) {
         const oldest = this.workerSpawnTimestamps.get(fallbackAccountId)?.[0] ?? spawnNow;
-        throw new AllAccountsCooldownError(family, Math.ceil((oldest + WORKER_SPAWN_WINDOW_MS - spawnNow) / 1000));
+        throw new AllAccountsCooldownError(family, Math.max(1, Math.ceil((oldest + WORKER_SPAWN_WINDOW_MS - spawnNow) / 1000)));
       }
       if (preferred.length > 0) {
         // 优先调度非特价完整 Pro 账号（含 gemini_flagship 桶），其次其他 Pro 账号，
@@ -1051,16 +1077,25 @@ export class AccountScheduler {
         const lease = shouldReserve
           ? this.createLease(chosen.id)
           : { release: () => {}, onWorkerAcquired: () => {} };
+        let pacingPlannedMs: number | undefined;
+        let pacingActualMs: number | undefined;
         try {
           await this.awaitCacheSettling(chosen.id, sessionKey, signal);
           if (shouldReserve) {
-            await this.awaitDispatchPacing(chosen.id, chosen.exitIp, signal);
+            const pacingStart = performance.now();
+            pacingPlannedMs = await this.awaitDispatchPacing(chosen.id, chosen.exitIp, signal);
+            pacingActualMs = Math.round((performance.now() - pacingStart) * 100) / 100;
           }
         } catch (err) {
           lease.release();
           throw err;
         }
-        return { account: chosen, ...lease };
+        return {
+          account: chosen,
+          ...lease,
+          ...(pacingPlannedMs !== undefined ? { pacingPlannedMs } : {}),
+          ...(pacingActualMs !== undefined ? { pacingActualMs } : {}),
+        };
       }
 
       const remainingDeadlineMs = deadline - Date.now();

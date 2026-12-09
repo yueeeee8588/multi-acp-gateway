@@ -25,13 +25,15 @@ export interface BuildAgyWorkerArgsOptions {
   logFile?: string;
 }
 
-const SENSITIVE_ENV_KEYS = [
+const SENSITIVE_ENV_KEYS = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
   "GOOGLE_APPLICATION_CREDENTIALS",
   "ANTIGRAVITY_APP_DATA_DIR",
   "ANTIGRAVITY_CONFIG_REL_DIR",
-] as const;
+  "GEMINI_CLI_HOME",
+  "AGY_DIR",
+]);
 
 const LOOPBACK_NO_PROXY_ENTRIES = ["127.0.0.1", "localhost", "::1"] as const;
 
@@ -57,8 +59,15 @@ export function getBrowserShimDir(dataRoot?: string): string {
 
   if (process.platform === "win32") {
     const openCmd = path.join(shimDir, "open.cmd");
-    if (!fs.existsSync(openCmd)) {
-      fs.writeFileSync(openCmd, "@exit /b 1\r\n", { mode: 0o755 });
+    const script = "@echo off\r\nexit /b 1\r\n";
+    let previous = "";
+    try {
+      previous = fs.readFileSync(openCmd, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    if (previous !== script) {
+      fs.writeFileSync(openCmd, script, { mode: 0o755 });
     }
   } else {
     for (const name of ["open", "xdg-open"]) {
@@ -114,19 +123,6 @@ function warnInvalidAgyPathOnce(source: "env" | "config", candidate: string, mes
 }
 
 export function resolveOfficialAgyBinary(agyPath?: string): string {
-  const configAgyPath = agyPath?.trim();
-  if (configAgyPath) {
-    if (isExistingFile(configAgyPath)) {
-      warnedInvalidAgyPaths.delete(`config:${configAgyPath}`);
-      return configAgyPath;
-    }
-    warnInvalidAgyPathOnce(
-      "config",
-      configAgyPath,
-      `[acp-8048] Configured agyPath '${configAgyPath}' does not exist; falling back to AGY_PATH/auto-detection.`,
-    );
-  }
-
   const envAgyPath = process.env.AGY_PATH?.trim();
   if (envAgyPath) {
     if (isExistingFile(envAgyPath)) {
@@ -136,7 +132,20 @@ export function resolveOfficialAgyBinary(agyPath?: string): string {
     warnInvalidAgyPathOnce(
       "env",
       envAgyPath,
-      `[acp-8048] AGY_PATH is set to '${envAgyPath}', but file does not exist; falling back to auto-detection.`,
+      `[agy-8048] AGY_PATH is set to '${envAgyPath}', but file does not exist; falling back to config/auto-detection.`,
+    );
+  }
+
+  const configAgyPath = agyPath?.trim();
+  if (configAgyPath) {
+    if (isExistingFile(configAgyPath)) {
+      warnedInvalidAgyPaths.delete(`config:${configAgyPath}`);
+      return configAgyPath;
+    }
+    warnInvalidAgyPathOnce(
+      "config",
+      configAgyPath,
+      `[agy-8048] Configured agyPath '${configAgyPath}' does not exist; falling back to auto-detection.`,
     );
   }
 
@@ -215,13 +224,15 @@ export function resolveOfficialAgyBinary(agyPath?: string): string {
         const isManaged = windows
           ? resolved.toLowerCase().startsWith(managedDir.toLowerCase())
           : resolved.startsWith(managedDir);
-        if (!isManaged) return candidate;
+        if (!isManaged) {
+          return candidate;
+        }
       }
     }
   }
 
   throw new Error(
-    "Antigravity CLI (agy.exe / agy) binary not found. Checked config.agyPath, AGY_PATH, PATH, and standard install directories. Please install agy.exe or specify its path in config.agyPath or AGY_PATH.",
+    "Antigravity CLI (agy.exe / agy) binary not found. Checked AGY_PATH, config.agyPath, PATH, and standard install directories. Please install agy.exe or specify its path in config.agyPath or AGY_PATH.",
   );
 }
 
@@ -259,13 +270,17 @@ export function buildIsolatedAgyEnv(opts: BuildIsolatedAgyEnvOptions): Record<st
 
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) {
+    if (v !== undefined && !SENSITIVE_ENV_KEYS.has(k.toUpperCase())) {
       env[k] = v;
     }
   }
 
-  for (const key of SENSITIVE_ENV_KEYS) {
-    delete env[key];
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (key !== upper && (
+      /^(?:HOME|USERPROFILE|XDG_(?:CONFIG|CACHE|STATE|DATA)_HOME)$/.test(upper) ||
+      (opts.allowBrowser !== true && /^(?:BROWSER|SSH_CONNECTION)$/.test(upper))
+    )) delete env[key];
   }
 
   env.HOME = homeDir;
@@ -276,22 +291,20 @@ export function buildIsolatedAgyEnv(opts: BuildIsolatedAgyEnvOptions): Record<st
   env.XDG_DATA_HOME = path.join(homeDir, ".local", "share");
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
 
-  if (opts.allowBrowser !== true) {
-    env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22";
-    env.BROWSER = "/usr/bin/false";
-  }
-
   if (opts.agyPath) {
     env.AGY_PATH = opts.agyPath;
   }
 
   if (opts.allowBrowser !== true) {
-    const shimDir = getBrowserShimDir(opts.dataRoot);
+    const shimDir = path.resolve(getBrowserShimDir(opts.dataRoot));
     const currentPath = env.PATH ?? env.Path ?? HOST_PATH;
     env.PATH = currentPath ? `${shimDir}${path.delimiter}${currentPath}` : shimDir;
-    if (process.platform === "win32" && "Path" in env) {
-      env.Path = env.PATH;
+    for (const key of Object.keys(env)) {
+      if (key !== "PATH" && key.toUpperCase() === "PATH") env[key] = env.PATH;
     }
+    if (process.platform === "win32") env.Path = env.PATH;
+    env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22";
+    env.BROWSER = process.platform === "win32" ? path.join(shimDir, "open.cmd") : "/usr/bin/false";
   }
 
   const normalizedProxy = opts.proxyUrl?.trim();
@@ -303,7 +316,7 @@ export function buildIsolatedAgyEnv(opts: BuildIsolatedAgyEnvOptions): Record<st
     env.https_proxy = normalizedProxy;
     env.all_proxy = normalizedProxy;
 
-    const loopbackNoProxy = LOOPBACK_NO_PROXY_ENTRIES.join(",");
+    const loopbackNoProxy = mergeNoProxy();
     env.NO_PROXY = loopbackNoProxy;
     env.no_proxy = loopbackNoProxy;
   }

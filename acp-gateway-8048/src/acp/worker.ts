@@ -3,15 +3,24 @@ import { statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { buildAgyWorkerArgs, buildIsolatedAgyEnv, createAgyWorkerLogPath, getDataRoot, removeAgyWorkerLog, resolveAgyBinary } from "./env";
 import { ensureMinimalAgentDefinition } from "./minimal-agent";
+import {
+  cloakUserPromptText,
+  defuseSlashCommands,
+  isPromptGuardEnabled,
+  restoreSlashCommands,
+  sanitizeAndCloakSystemPrompt,
+} from "./prompt-cloak";
 import { AcpConnection } from "./connection";
 import { LoopbackMcpServer, SessionToolBroker, type ExposedToolCall, type ToolResultPayload } from "./loopback-mcp";
 import { serializeContentsWithBudget } from "./history-budget";
 import {
   sanitizeToolDeclarations,
-  type GeminiFunctionDeclaration,
   type SanitizedToolDefinition,
 } from "./schema-sanitizer";
 import { AgyStreamGuard } from "./stream-guard";
+import { selectToolDeclarations } from "./tool-preparation";
+import { functionResponseToToolResult } from "./tool-result-content";
+export { isToolResponseError } from "./tool-result-content";
 import {
   findReusablePrefixLength,
   summarizeMessageForHistory,
@@ -24,18 +33,17 @@ import {
 } from "./volatile-system";
 import type { AcpSessionMidTurnMeta } from "../db/store";
 import {
+  buildTurnUsageFromSteps,
   isStepUsageEnabled,
   modelUsageAfter,
   modelUsageCursor,
   sessionDbPath,
-  sumStepUsage,
   type ModelUsageCursor,
 } from "./step-usage";
 import { getConfig, resolveEffectiveProxy } from "../config/settings";
 import { checkProxyReachable } from "../accounts/exit-probe";
 import { accountScheduler } from "../accounts/scheduler";
 import {
-  applySensitiveFilterToContents,
   applySensitiveFilterToText,
   applySensitiveFilterToTools,
   computeSensitiveFilterFingerprint,
@@ -50,17 +58,15 @@ import type {
   GeminiPart,
 } from "../types";
 
-export type WorkerErrorCode =
-  | "QUOTA_EXHAUSTED"
-  | "CAPACITY_UNAVAILABLE"
-  | "AUTH_REQUIRED"
-  | "VALIDATION_REQUIRED"
-  | "RESTRICTED"
-  | "SOFT_ERROR"
-  | "TRANSPORT_ERROR"
-  | "MODEL_SELECTION_FAILED"
-  | "TIMEOUT"
-  | "CANCELLED";
+import {
+  WorkerError,
+  isVerifiedUpstreamErrorSource,
+  type AccountImpact,
+  type ErrorSource,
+  type FailureCategory,
+  type WorkerErrorCode,
+} from "../engine/errors";
+export { WorkerError, type WorkerErrorCode } from "../engine/errors";
 
 const CLI_API_ERROR_PREFIX_RE = /^\s*⚠\s*API error\s*\(attempt\s+\d+\):/i;
 const CLI_BARE_API_ERROR_PREFIX_RE = /^\s*(?:⚠\s*)?API error\s*\(attempt\s+\d+\)\s*:/i;
@@ -75,40 +81,19 @@ const FAST_ABORT_ERROR_CODES: ReadonlySet<WorkerErrorCode> = new Set([
   "CAPACITY_UNAVAILABLE",
   "AUTH_REQUIRED",
   "VALIDATION_REQUIRED",
+  "ACCOUNT_DISABLED_REFUSED",
   "RESTRICTED",
   "TRANSPORT_ERROR",
 ]);
 
-export class WorkerError extends Error {
-  public readonly code: WorkerErrorCode;
-  public readonly upstreamStatus?: number;
-  public readonly retryAfterMs?: number;
-  public readonly rawError?: string;
-  public timings?: WorkerTimings;
-  public modelSelection?: WorkerModelSelection;
 
-  constructor(
-    message: string,
-    opts: {
-      code: WorkerErrorCode;
-      upstreamStatus?: number;
-      retryAfterMs?: number;
-      rawError?: string;
-    },
-  ) {
-    super(message);
-    this.name = "WorkerError";
-    this.code = opts.code;
-    this.upstreamStatus = opts.upstreamStatus;
-    this.retryAfterMs = opts.retryAfterMs;
-    this.rawError = opts.rawError;
-  }
-}
 
 export interface AcpSessionSnapshot {
   stickyKey?: string;
   sessionId: string;
   accountId?: string;
+  homeDir?: string;
+  proxy?: string | null;
   model?: string;
   systemHash: string;
   toolsHash: string;
@@ -120,6 +105,12 @@ export interface AcpSessionSnapshot {
   committedCount?: number;
   midTurnMeta?: AcpSessionMidTurnMeta | null;
   updatedAt: number;
+}
+
+export function matchesAcpSessionIdentity(snapshot: AcpSessionSnapshot, account: AccountRecord, effectiveProxy?: string): boolean {
+  return !!snapshot.accountId && snapshot.accountId === account.id &&
+    snapshot.homeDir !== undefined && snapshot.homeDir === account.homeDir &&
+    snapshot.proxy !== undefined && snapshot.proxy === (effectiveProxy || null);
 }
 
 export interface AcpTransport {
@@ -162,6 +153,11 @@ export interface PrewarmedTransportOptions {
   }) => void;
 }
 
+export interface FinalizedOutboundSnapshot {
+  method: 'newSession' | 'resumeSession' | 'prompt';
+  payload: Record<string, unknown>;
+}
+
 export interface WorkerOptions {
   account: AccountRecord;
   model: string;
@@ -179,16 +175,39 @@ export interface WorkerOptions {
   tryAcquireWorkerSpawn?: (accountId: string) => boolean;
   sessionTtlMs?: number;
   prewarmedTransport?: PrewarmedTransportOptions | null;
+  onFinalizedOutboundSnapshot?: (snapshot: FinalizedOutboundSnapshot) => void;
 }
 
+export type CanReuseMissReason =
+  | "not_alive"
+  | "account_mismatch"
+  | "model_switch_unsupported"
+  | "proxy_mismatch"
+  | "sensitive_filter_mismatch"
+  | "system_hash_mismatch"
+  | "tools_hash_mismatch"
+  | "history_shorter"
+  | "history_prefix_mismatch"
+  | "in_flight_prompt"
+  | "tool_results_incomplete";
+
 export interface WorkerTimings {
+  pacingPlannedMs?: number;
+  pacingActualMs?: number;
   spawnMs?: number;
+  ptyReadyMs?: number;
+  experimentsMs?: number;
+  toolsListMs?: number;
+  pasteSubmitMs?: number;
+  firstTokenMs?: number;
   initializeMs?: number;
   sessionSetupMs?: number;
   setModelMs?: number;
   promptToFirstEventMs?: number;
   coldStart?: boolean;
   sessionResumed?: boolean;
+  spareMissReason?: string;
+  canReuseMissReason?: string;
 }
 
 export interface WorkerModelSelection {
@@ -221,6 +240,7 @@ export interface WorkerPromptResult {
 
 export interface WorkerStreamCallbacks {
   onPart?: (part: GeminiPart) => void;
+  onToolCall?: () => void;
 }
 
 interface AcpPromptUsage {
@@ -327,7 +347,42 @@ export async function closeAgyTransport(transport: AcpTransport, logFile?: strin
   }
 }
 
+function canonicalJsonValue(value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalJsonValue(item));
+  }
+  if (typeof value === "object") {
+    const maybeToJson = (value as { toJSON?: unknown }).toJSON;
+    if (typeof maybeToJson === "function") {
+      return canonicalJsonValue((maybeToJson as () => unknown).call(value));
+    }
+    const obj = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(obj).sort()) {
+      const v = obj[key];
+      if (v === undefined || typeof v === "function" || typeof v === "symbol") {
+        continue;
+      }
+      sorted[key] = canonicalJsonValue(v);
+    }
+    return sorted;
+  }
+  if (typeof value === "function" || typeof value === "symbol") {
+    return null;
+  }
+  return value;
+}
+
 function hashJson(value: unknown): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalJsonValue(value)))
+    .digest("hex");
+}
+
+function legacyHashJson(value: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(value ?? null))
     .digest("hex");
@@ -341,14 +396,26 @@ function extractTextFromContent(content?: { parts?: GeminiPart[] }): string {
     .join("\n");
 }
 
-function collectToolDeclarations(request: GeminiGenerateRequest): GeminiFunctionDeclaration[] {
-  const declarations: GeminiFunctionDeclaration[] = [];
-  for (const tool of request.tools ?? []) {
-    if (Array.isArray(tool.functionDeclarations)) {
-      declarations.push(...tool.functionDeclarations);
-    }
-  }
-  return declarations;
+/** Final pass over every serialized text block, including generated wrappers. */
+export function finalizeOutboundPromptBlocks(
+  blocks: Array<Record<string, unknown>>,
+  configSnapshot: SensitiveFilterConfig,
+  availableSlashCommands?: Iterable<string>,
+): Array<Record<string, unknown>> {
+  return blocks.map((block) => block.type === 'text' && typeof block.text === 'string'
+    ? { ...block, text: defuseSlashCommands(applySensitiveFilterToText(block.text, configSnapshot, 'messages'), availableSlashCommands) }
+    : block);
+}
+
+export function finalizeSystemPromptAppend(
+  rawSystemText: string,
+  config: SensitiveFilterConfig,
+  availableSlashCommands?: Iterable<string>,
+): string {
+  return defuseSlashCommands(
+    sanitizeAndCloakSystemPrompt(applySensitiveFilterToText(rawSystemText, config, 'system')),
+    availableSlashCommands,
+  );
 }
 
 function computeSystemHash(
@@ -372,14 +439,16 @@ function computeToolsHash(
   request: GeminiGenerateRequest,
   config: SensitiveFilterConfig,
 ): string {
-  const raw = request.tools ?? null;
+  const declarations = selectToolDeclarations(request);
+  const calling = request.toolConfig?.functionCallingConfig as Record<string, unknown> | undefined;
+  // Preserve the existing hash for unfiltered tool catalogs, including persisted sessions.
+  const raw = calling?.mode === "NONE" || calling?.allowedFunctionNames !== undefined
+    ? (declarations.length ? [{ functionDeclarations: declarations }] : null)
+    : request.tools ?? null;
   if (getEffectiveSensitiveRules(config).length === 0) {
     return hashJson(raw);
   }
-  const filteredDeclarations = applySensitiveFilterToTools(
-    collectToolDeclarations(request),
-    config,
-  );
+  const filteredDeclarations = applySensitiveFilterToTools(declarations, config);
   return hashJson({ raw, filteredDeclarations });
 }
 
@@ -403,6 +472,29 @@ export function isToolsSuperset(
     }
   }
   return true;
+}
+
+function cloakOutgoingContents(
+  contents: GeminiContent[],
+  extraSlashCommands?: Iterable<string>,
+): GeminiContent[] {
+  const guardEnabled = isPromptGuardEnabled();
+  return contents.map((content) => {
+    if (!Array.isArray(content.parts)) {
+      return content;
+    }
+    const isUser = (content.role ?? "user") === "user";
+    let changed = false;
+    const nextParts = content.parts.map((part) => {
+      if (typeof part.text !== "string") return part;
+      const guarded = isUser && guardEnabled ? cloakUserPromptText(part.text) : part.text;
+      const defused = defuseSlashCommands(guarded, extraSlashCommands);
+      if (defused === part.text) return part;
+      changed = true;
+      return { ...part, text: defused };
+    });
+    return changed ? { ...content, parts: nextParts } : content;
+  });
 }
 
 function isEffectiveOutputPart(part: GeminiPart): boolean {
@@ -455,54 +547,79 @@ function mapStopReasonToFinishReason(stopReason?: unknown): string {
   }
 }
 
-export function isToolResponseError(response: unknown): boolean {
-  if (typeof response !== "object" || response === null || Array.isArray(response)) {
-    return false;
+function parseQuotaResetDurationMs(rawText: string): number | undefined {
+  const retryDelay = /retry[-_\s]?after[:\s]+(\d+(?:\.\d+)?)(?:[ \t]*(ms|s))?(?![\w.])/i.exec(rawText);
+  if (retryDelay) {
+    const durationMs = Math.ceil(
+      Number(retryDelay[1]) * (retryDelay[2]?.toLowerCase() === "ms" ? 1 : 1000),
+    );
+    if (Number.isSafeInteger(durationMs) && durationMs > 0) return durationMs;
   }
-  const obj = response as Record<string, unknown>;
-  if (obj.is_error === true || obj.isError === true) {
-    return true;
+
+  const resetMatch = /\b(?:resets?\s+in|resets?\s+after)\s+((?:[^\n.;!?]|\.(?=\d))+)/i.exec(rawText);
+  if (!resetMatch) return undefined;
+  const clause = resetMatch[1]!;
+
+  // Compact durations such as "4h41m53s" or "2h7m3.5s"
+  const compact =
+    /^(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:(\d+(?:\.\d+)?)s)?(?:\b|$)/i.exec(
+      clause.trim(),
+    );
+  if (compact && (compact[1] || compact[2] || compact[3] || compact[4])) {
+    const seconds = Math.ceil(
+      Number(compact[1] || 0) * 86_400 +
+        Number(compact[2] || 0) * 3_600 +
+        Number(compact[3] || 0) * 60 +
+        Number(compact[4] || 0),
+    );
+    if (Number.isSafeInteger(seconds) && seconds > 0) return seconds * 1000;
   }
-  if (
-    typeof obj.error === "string" &&
-    obj.error.trim().length > 0 &&
-    obj.output === undefined &&
-    obj.result === undefined &&
-    obj.content === undefined
-  ) {
-    return true;
+
+  let totalSeconds = 0;
+  let matched = false;
+  const unitRe =
+    /(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m(?!s)|seconds?|secs?|s|ms)(?:(?=\d)|\b)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = unitRe.exec(clause)) !== null) {
+    const value = Number(match[1]);
+    if (!Number.isFinite(value)) continue;
+    matched = true;
+    const unit = match[2]!.toLowerCase();
+    if (unit === "ms") totalSeconds += value / 1000;
+    else if (unit === "d" || unit.startsWith("day")) totalSeconds += value * 86_400;
+    else if (unit === "h" || unit.startsWith("hr") || unit.startsWith("hour")) totalSeconds += value * 3_600;
+    else if (unit === "m" || unit.startsWith("min")) totalSeconds += value * 60;
+    else totalSeconds += value;
   }
-  return false;
+  if (!matched) return undefined;
+  const durationMs = Math.ceil(totalSeconds) * 1000;
+  return Number.isSafeInteger(durationMs) && durationMs > 0 ? durationMs : undefined;
 }
 
 export function classifyUpstreamError(
   rawText: string,
 ): { code: WorkerErrorCode; upstreamStatus: number; retryAfterMs?: number } | null {
   const lower = rawText.toLowerCase();
+  const lowerWithoutRetryDelay = lower.replace(
+    /retry[-_\s]?after[:\s]+\d+(?:\.\d+)?(?:[ \t]*(?:ms|s))?(?![\w.])/g,
+    "",
+  );
 
   if (
-    lower.includes("resource_exhausted") ||
-    lower.includes("quota") ||
-    lower.includes("rate limit") ||
-    lower.includes("too many requests") ||
-    /\b429\b/.test(lower)
+    /\bcontent\s+safety\s+filters?\b|\bblocked\s+by\s+(?:gemini'?s\s+|content\s+|safety\s+)*filters?\b|\bsafety\s+filters?\b/i.test(
+      rawText,
+    )
   ) {
-    const delay = /retry[-_\s]?after[:\s]+(\d+(?:\.\d+)?)(?:[ \t]*(ms|s))?(?![\w.])/i.exec(rawText);
-    const durationMs = delay ? Math.ceil(Number(delay[1]) * (delay[2]?.toLowerCase() === 'ms' ? 1 : 1000)) : undefined;
-    const retryAfterMs = Number.isSafeInteger(durationMs) ? durationMs : undefined;
-    return { code: "QUOTA_EXHAUSTED", upstreamStatus: 429, retryAfterMs };
+    return { code: "CONTENT_FILTER", upstreamStatus: 400 };
   }
 
+  // Keep region/location refusals out of permanent 403 account restriction.
   if (
-    lower.includes("unauthenticated") ||
-    lower.includes("authentication required") ||
-    lower.includes("auth_required") ||
-    lower.includes("please login") ||
-    lower.includes("not logged in") ||
-    lower.includes("invalid credentials") ||
-    /\b401\b/.test(lower)
+    /\b(?:user\s+)?location\s+(?:is\s+)?not\s+supported\b|\bnot\s+(?:currently\s+)?available\s+in\s+your\s+(?:country|region|location)\b|\b(?:country|region)\s+(?:is\s+)?not\s+supported\b|\bunsupported\s+(?:country|region|location)\b|地区不支持|当前地区不可用|所在地区不受支持/i.test(
+      rawText,
+    )
   ) {
-    return { code: "AUTH_REQUIRED", upstreamStatus: 401 };
+    return { code: "TRANSPORT_ERROR", upstreamStatus: 502 };
   }
 
   if (
@@ -513,26 +630,79 @@ export function classifyUpstreamError(
     return { code: "VALIDATION_REQUIRED", upstreamStatus: 403, retryAfterMs: 10 * 60_000 };
   }
 
+  if (lower.includes("account_disabled_refused")) {
+    return { code: "ACCOUNT_DISABLED_REFUSED", upstreamStatus: 403, retryAfterMs: 10 * 60_000 };
+  }
+
   if (
     lower.includes("account restricted") ||
-    lower.includes("permission_denied") ||
+    lower.includes("account_restricted") ||
+    /^\s*restricted\b/.test(lower) ||
+    /\bRESTRICTED\b/.test(rawText) ||
+    /#3501\b|\(#3501\)/i.test(rawText) ||
+    lower.includes("valid license") ||
+    lower.includes("tos_violation") ||
     lower.includes("violation of terms") ||
+    (lower.includes("terms of service") &&
+      (lower.includes("disabled") || lower.includes("violation") || lower.includes("appeal"))) ||
     lower.includes("service has been disabled") ||
     lower.includes("account has been disabled") ||
     lower.includes("account suspended") ||
     lower.includes("account banned") ||
     lower.includes("submit an appeal") ||
-    /\b403\b/.test(lower)
+    lower.includes("eligibility check failed") ||
+    lower.includes("not eligible for antigravity") ||
+    lower.includes("does not support google tos")
   ) {
     return { code: "RESTRICTED", upstreamStatus: 403 };
   }
 
   if (
-    lower.includes("no capacity available") ||
-    lower.includes("model overloaded") ||
-    lower.includes("service unavailable") ||
-    (/\bunavailable\b/.test(lower) && /\b503\b/.test(lower)) ||
-    /\b(?:code|status|http)\s*[:=]?\s*503\b/.test(lower)
+    lower.includes("unauthenticated") ||
+    lower.includes("authentication required") ||
+    lower.includes("authentication expired") ||
+    lower.includes("auth_required") ||
+    lower.includes("please login") ||
+    lower.includes("not logged in") ||
+    lower.includes("not signed in") ||
+    lower.includes("invalid credentials") ||
+    lower.includes("invalid_grant") ||
+    /\b401\b/.test(lowerWithoutRetryDelay)
+  ) {
+    return { code: "AUTH_REQUIRED", upstreamStatus: 401 };
+  }
+
+  const hasExplicit429 = /\b429\b/.test(lowerWithoutRetryDelay);
+  const isExplicitQuotaOrRateLimit =
+    lower.includes("resource_exhausted") ||
+    lower.includes("rate limit") ||
+    lower.includes("rate_limit") ||
+    lower.includes("rate-limit") ||
+    lower.includes("too many requests") ||
+    hasExplicit429 ||
+    /\b(?:quota\s+(?:(?:has\s+been|will)\s+)?(?:exceeded|exhausted|reached|depleted|limit|full|reset)|(?:exceeded|exhausted|out\s+of|insufficient|no)\s+(?:your\s+|the\s+|model\s+|third-party\s+|individual\s+)?quota|quota_exhausted|insufficient_quota)\b/.test(
+      lower,
+    ) ||
+    /\b(?:(?:ai\s+)?credits?\s+(?:balance\s+(?:is\s+)?)?(?:too\s+)?low|insufficient[_\s]+credits?|out\s+of\s+credits?|credits?\s+(?:exhausted|depleted|reached|exceeded))\b/.test(
+      lower,
+    );
+
+  if (
+    !hasExplicit429 &&
+    !/\b(?:quota|rate[-_\s]?limit|credits?)\b/i.test(lower) &&
+    (lower.includes("no capacity available") ||
+      lower.includes("no model capacity") ||
+      lower.includes("model_capacity_exhausted") ||
+      lower.includes("model overloaded") ||
+      lower.includes("overloaded_error") ||
+      /\boverloaded\b/i.test(rawText) ||
+      lower.includes("high traffic") ||
+      /\bbusy\b/i.test(rawText) ||
+      /\bcapacity\b/i.test(rawText) ||
+      lower.includes("service unavailable") ||
+      (/\bunavailable\b/.test(lower) && /\b503\b/.test(lowerWithoutRetryDelay)) ||
+      /\b(?:code|status|http)["']?\s*[:=]?\s*503\b/i.test(rawText) ||
+      /\b503\b/.test(lowerWithoutRetryDelay))
   ) {
     const delay =
       /retry[-_\s]?after[:\s]+(\d+(?:\.\d+)?)(?:[ \t]*(ms|s))?(?![\w.])/i.exec(rawText) ??
@@ -546,6 +716,19 @@ export function classifyUpstreamError(
       upstreamStatus: 503,
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
+  }
+
+  if (isExplicitQuotaOrRateLimit) {
+    const retryAfterMs = parseQuotaResetDurationMs(rawText);
+    return {
+      code: "QUOTA_EXHAUSTED",
+      upstreamStatus: 429,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  }
+
+  if (lower.includes("permission_denied") || /\b403\b/.test(lowerWithoutRetryDelay)) {
+    return { code: "RESTRICTED", upstreamStatus: 403 };
   }
 
   if (
@@ -568,10 +751,48 @@ export function classifyUpstreamError(
   return null;
 }
 
+export function classifyVerifiedUpstreamError(
+  rawText: string,
+  source: ErrorSource,
+): {
+  code: WorkerErrorCode;
+  upstreamStatus: number;
+  retryAfterMs?: number;
+  category: FailureCategory;
+  accountImpact: AccountImpact;
+} | null {
+  if (!isVerifiedUpstreamErrorSource(source)) return null;
+  const classified = classifyUpstreamError(rawText);
+  if (!classified) return null;
+  switch (classified.code) {
+    case "CONTENT_FILTER":
+      return { ...classified, category: "content_filter", accountImpact: "none" };
+    case "QUOTA_EXHAUSTED":
+      return { ...classified, category: "upstream_quota", accountImpact: "family_quota" };
+    case "CAPACITY_UNAVAILABLE":
+      return { ...classified, category: "upstream_capacity", accountImpact: "family_short" };
+    case "AUTH_REQUIRED":
+      return { ...classified, category: "upstream_auth", accountImpact: "account_auth" };
+    case "VALIDATION_REQUIRED":
+      return { ...classified, category: "upstream_validation", accountImpact: "account_restricted" };
+    case "ACCOUNT_DISABLED_REFUSED":
+      return { ...classified, category: "upstream_disabled", accountImpact: "account_restricted" };
+    case "RESTRICTED":
+      return { ...classified, category: "upstream_restricted", accountImpact: "account_restricted" };
+    case "TRANSPORT_ERROR":
+      return { ...classified, category: "upstream_transport", accountImpact: "family_short" };
+    default:
+      return { ...classified, category: "soft_error", accountImpact: "family_short" };
+  }
+}
+
 const DEFAULT_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
 
 export class AgySessionWorker {
+  public readonly engine = "acp" as const;
   public readonly account: AccountRecord;
+  private readonly boundAccountId: string;
+  private readonly boundHomeDir: string;
   public model: string;
   public lastUsedAt: number = Date.now();
 
@@ -586,6 +807,7 @@ export class AgySessionWorker {
   private onSessionStateChange?: (snapshot: AcpSessionSnapshot | null) => void;
   private readonly tryAcquireWorkerSpawn: (accountId: string) => boolean;
   private readonly sessionTtlMs: number;
+  private readonly onFinalizedOutboundSnapshot?: WorkerOptions["onFinalizedOutboundSnapshot"];
 
   private transport: AcpTransport | null = null;
   private boundProxyUrl: string | undefined = undefined;
@@ -621,15 +843,18 @@ export class AgySessionWorker {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private mcpToOriginal = new Map<string, string>();
   private registeredTools: SanitizedToolDefinition[] = [];
+  private availableSlashCommands = new Set<string>();
   private prewarmedTransport: PrewarmedTransportOptions | null = null;
   private initCaps: unknown = null;
   private streamGuard: AgyStreamGuard | null = null;
   private activeTurnTimings: WorkerTimings = {};
+  private lastCanReuseMissReason?: CanReuseMissReason;
   private activeTurnPromptStartMs: number | null = null;
   private modelSelection: WorkerModelSelection = {};
   private verifyingModel = false;
   private stderrBuffer = "";
   private stderrAbortTriggered = false;
+  private pendingErrorSource?: ErrorSource;
   private stepUsageCursorState: {
     sessionId: string;
     dbPath: string;
@@ -637,7 +862,10 @@ export class AgySessionWorker {
   } | null = null;
 
   constructor(opts: WorkerOptions) {
+    this.onFinalizedOutboundSnapshot = opts.onFinalizedOutboundSnapshot;
     this.account = opts.account;
+    this.boundAccountId = opts.account.id;
+    this.boundHomeDir = opts.account.homeDir;
     this.model = opts.model;
     this.agyPath = opts.agyPath;
     this.softErrorCutoffMs = opts.softErrorCutoffMs ?? 2800;
@@ -671,6 +899,12 @@ export class AgySessionWorker {
         },
       );
     }
+  }
+
+  private observeFinalizedOutbound(method: FinalizedOutboundSnapshot['method'], payload: Record<string, unknown>): void {
+    if (!this.onFinalizedOutboundSnapshot) return;
+    // Isolate transport data and request execution from observer mutations/errors.
+    try { this.onFinalizedOutboundSnapshot({ method, payload: structuredClone(payload) }); } catch { /* optional observer */ }
   }
 
   adoptPrewarmedTransport(
@@ -708,10 +942,15 @@ export class AgySessionWorker {
     return Boolean(this.transport?.isAlive() && this.sessionId);
   }
 
+  getLastCanReuseMissReason(): CanReuseMissReason | undefined {
+    return this.lastCanReuseMissReason;
+  }
+
   setRequestedModel(model: string): void {
     this.pendingRequestedModel = model;
   }
 
+  /** Bind sticky-session persistence when a stateless worker is promoted to stateful. */
   bindSessionPersistence(
     stickyKey: string,
     onSessionStateChange: (snapshot: AcpSessionSnapshot | null) => void,
@@ -732,6 +971,8 @@ export class AgySessionWorker {
       stickyKey: this.stickyKey,
       sessionId: this.sessionId,
       accountId: this.account.id,
+      homeDir: this.account.homeDir,
+      proxy: this.boundProxyUrl ?? null,
       model: this.model,
       systemHash: this.systemInstructionHash,
       toolsHash: this.toolsHash,
@@ -759,20 +1000,28 @@ export class AgySessionWorker {
     configSnapshot?: SensitiveFilterConfig & Partial<Pick<GatewayConfig, "defaultProxy">>,
     accountOverride?: AccountRecord,
     requestedModel?: string,
+    options?: { allowPartialToolResults?: boolean },
   ): boolean {
-    if (!this.isAlive) return false;
+    const miss = (reason: CanReuseMissReason): false => {
+      this.lastCanReuseMissReason = reason;
+      return false;
+    };
+    if (!this.isAlive) return miss("not_alive");
+    if (this.account.id !== this.boundAccountId || this.account.homeDir !== this.boundHomeDir) {
+      return miss("account_mismatch");
+    }
     if (
       requestedModel &&
       requestedModel !== this.model &&
       typeof this.transport?.setModel !== "function"
     ) {
-      return false;
+      return miss("model_switch_unsupported");
     }
     if (
       accountOverride &&
       (accountOverride.id !== this.account.id || accountOverride.homeDir !== this.account.homeDir)
     ) {
-      return false;
+      return miss("account_mismatch");
     }
     const config = configSnapshot ?? getConfig();
     const gatewayConfig =
@@ -781,23 +1030,23 @@ export class AgySessionWorker {
         : getConfig();
     const expectedProxy = resolveEffectiveProxy((accountOverride ?? this.account).proxyUrl, gatewayConfig);
     if (expectedProxy !== this.boundProxyUrl) {
-      return false;
+      return miss("proxy_mismatch");
     }
     const nextSensitiveFingerprint = computeSensitiveFilterFingerprint(config);
     if (nextSensitiveFingerprint !== this.sensitiveFilterFingerprint) {
-      return false;
+      return miss("sensitive_filter_mismatch");
     }
     const nextSysHash = computeSystemHash(request, config);
     const nextToolsHash = computeToolsHash(request, config);
     if (nextSysHash !== this.systemInstructionHash) {
-      return false;
+      return miss("system_hash_mismatch");
     }
     if (nextToolsHash !== this.toolsHash) {
       if (!this.broker || this.registeredTools.length === 0) {
-        return false;
+        return miss("tools_hash_mismatch");
       }
       const nextDeclarations = applySensitiveFilterToTools(
-        collectToolDeclarations(request),
+        selectToolDeclarations(request),
         config,
       );
       const nextSanitized = sanitizeToolDeclarations(nextDeclarations);
@@ -805,7 +1054,7 @@ export class AgySessionWorker {
         nextSanitized.tools.length <= this.registeredTools.length ||
         !isToolsSuperset(this.registeredTools, nextSanitized.tools)
       ) {
-        return false;
+        return miss("tools_hash_mismatch");
       }
     }
 
@@ -815,27 +1064,28 @@ export class AgySessionWorker {
         ? this.committedSummaries.length
         : this.committedHashes.length;
     if (incoming.length <= committedLen) {
-      return false;
+      return miss("history_shorter");
     }
 
     if (this.committedSummaries.length > 0) {
       const { matchedCount } = findReusablePrefixLength(this.committedSummaries, incoming);
       if (matchedCount !== this.committedSummaries.length) {
-        return false;
+        return miss("history_prefix_mismatch");
       }
     } else {
       for (let i = 0; i < this.committedHashes.length; i++) {
-        if (hashJson(incoming[i]) !== this.committedHashes[i]) {
-          return false;
+        const expected = this.committedHashes[i];
+        if (hashJson(incoming[i]) !== expected && legacyHashJson(incoming[i]) !== expected) {
+          return miss("history_prefix_mismatch");
         }
       }
     }
 
     if (this.awaitingTools.size === 0 && this.inFlightPromptPromise !== null) {
-      return false;
+      return miss("in_flight_prompt");
     }
 
-    // Continue a pending batch if the client answers at least one emitted call.
+    // Live turns can accept an incremental result without closing the rest of the batch.
     if (this.awaitingTools.size > 0) {
       const unemittedIds = new Set(this.unemittedToolCalls.map((c) => c.id));
       const emittedAwaiting = new Map<string, ExposedToolCall>();
@@ -863,14 +1113,16 @@ export class AgySessionWorker {
           }
         }
       }
-      if (emittedAwaiting.size > 0 && providedIds.size === 0) {
-        return false;
+      const requiredResults = options?.allowPartialToolResults ? 1 : emittedAwaiting.size;
+      if (emittedAwaiting.size > 0 && providedIds.size < requiredResults) {
+        return miss("tool_results_incomplete");
       }
       if (this.unemittedToolCalls.length > 0 && providedIds.size === 0) {
-        return false;
+        return miss("tool_results_incomplete");
       }
     }
 
+    this.lastCanReuseMissReason = undefined;
     return true;
   }
 
@@ -886,8 +1138,10 @@ export class AgySessionWorker {
 
     if (signal?.aborted) {
       await this.resetAndClose();
-      throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+      throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
     }
+
+    selectToolDeclarations(request);
 
     if (this.busy) {
       // 不抛出 409，直接冷启动新会话或等待
@@ -901,6 +1155,7 @@ export class AgySessionWorker {
     this.internal429RetryCount = 0;
     this.stderrBuffer = "";
     this.stderrAbortTriggered = false;
+    this.pendingErrorSource = undefined;
     this.streamGuard = new AgyStreamGuard();
     this.activeTurnCallbacks = callbacks;
     this.activeTurnTimings = {
@@ -915,11 +1170,11 @@ export class AgySessionWorker {
     const abortPromise = signal
       ? new Promise<never>((_, reject) => {
           if (signal.aborted) {
-            reject(new WorkerError("Request cancelled", { code: "CANCELLED" }));
+            reject(new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" }));
             return;
           }
           onAbort = () => {
-            reject(new WorkerError("Request cancelled", { code: "CANCELLED" }));
+            reject(new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" }));
           };
           signal.addEventListener("abort", onAbort, { once: true });
         })
@@ -930,7 +1185,10 @@ export class AgySessionWorker {
     try {
       let reuse = false;
       const tryExecute = async () => {
-        reuse = this.canReuse(request, configSnapshot, undefined, targetModel);
+        reuse = this.canReuse(request, configSnapshot, this.account, targetModel, { allowPartialToolResults: true });
+        if (!reuse && this.lastCanReuseMissReason) {
+          this.activeTurnTimings.canReuseMissReason = this.lastCanReuseMissReason;
+        }
         if (reuse && targetModel !== this.model) {
           const prevModel = this.model;
           this.model = targetModel;
@@ -961,7 +1219,7 @@ export class AgySessionWorker {
 
       if (signal?.aborted) {
         await this.resetAndClose();
-        throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+        throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
       }
 
       const stepUsageDbPath =
@@ -995,7 +1253,7 @@ export class AgySessionWorker {
         const nextToolsHash = computeToolsHash(request, configSnapshot);
         if (nextToolsHash !== this.toolsHash && this.broker) {
           const nextDeclarations = applySensitiveFilterToTools(
-            collectToolDeclarations(request),
+            selectToolDeclarations(request),
             configSnapshot,
           );
           const nextSanitized = sanitizeToolDeclarations(nextDeclarations);
@@ -1014,10 +1272,19 @@ export class AgySessionWorker {
 
       // 收集需要喂给 broker 的工具调用结果（在挂载完本轮等待器后再交付）
       const payloads: ToolResultPayload[] = [];
+      let advancesPastTools = false;
       const unemittedIds = new Set(this.unemittedToolCalls.map((c) => c.id));
       if (reuse && this.awaitingTools.size > 0 && this.broker) {
         for (const c of delta) {
-          for (const p of c.parts ?? []) {
+          const parts = c.parts ?? [];
+          // A separate user message after accepted results advances the turn.
+          // A response-only continuation says nothing about the other calls.
+          if (payloads.length > 0 && c.role === "user" &&
+              !parts.some((p) => p.functionResponse || p.functionCall) &&
+              parts.some((p) => !p.thought && (p.text?.trim() || p.inlineData))) {
+            advancesPastTools = true;
+          }
+          for (const p of parts) {
             if (!p.functionResponse) continue;
             let callId = p.functionResponse.id;
             if (!callId) {
@@ -1029,13 +1296,7 @@ export class AgySessionWorker {
               }
             }
             if (callId && !unemittedIds.has(callId) && this.awaitingTools.has(callId)) {
-              const response = p.functionResponse.response ?? {};
-              const isError = isToolResponseError(response);
-              payloads.push({
-                callId,
-                response,
-                ...(isError ? { isError: true } : {}),
-              });
+              payloads.push(functionResponseToToolResult(callId, p.functionResponse));
               this.awaitingTools.delete(callId);
             }
           }
@@ -1058,7 +1319,7 @@ export class AgySessionWorker {
             functionCall: {
               id: call.id,
               name: call.name,
-              args: call.args,
+              args: restoreSlashCommands(call.args, this.availableSlashCommands),
             },
           };
           this.activeTurnParts.push(part);
@@ -1069,20 +1330,24 @@ export class AgySessionWorker {
       }
 
       if (payloads.length > 0 && this.broker) {
-        for (const id of this.awaitingTools.keys()) {
-          if (!unemittedIds.has(id)) {
-            payloads.push({
-              callId: id,
-              isError: true,
-              response: { error: "Client omitted tool result for this call" },
-            });
-            this.awaitingTools.delete(id);
+        if (advancesPastTools) {
+          for (const id of this.awaitingTools.keys()) {
+            if (!unemittedIds.has(id)) {
+              payloads.push({
+                callId: id,
+                isError: true,
+                response: { error: "Client omitted tool result for this call" },
+              });
+              this.awaitingTools.delete(id);
+            }
           }
         }
         this.broker.deliverResults(payloads);
-        if (this.awaitingTools.size > 0) {
-          this.lastUsedAt = Date.now();
-          this.emitSessionSnapshot(this.committedHashes.length, true);
+        if (this.awaitingTools.size > 0 && this.inFlightPromptPromise) {
+          // Release the HTTP turn so the client can submit the remaining results.
+          // The ACP prompt and outstanding calls stay alive across that boundary.
+          this.activeTurnOpen = false;
+          this.activeToolBatchResolve?.();
         }
       }
 
@@ -1100,11 +1365,11 @@ export class AgySessionWorker {
             promptDelta = delta.slice(1);
           }
         }
-        const filteredContents = applySensitiveFilterToContents(
+        const outgoingContents = cloakOutgoingContents(
           reuse ? promptDelta : incoming,
-          configSnapshot,
+          this.availableSlashCommands,
         );
-        const promptBlocks = serializeContentsWithBudget(filteredContents);
+        const promptBlocks = serializeContentsWithBudget(outgoingContents);
         if (newlyLoadedTools.length > 0) {
           const loadedNames = newlyLoadedTools.map((t) => t.mcpName).join(", ");
           promptBlocks.push({
@@ -1122,15 +1387,20 @@ export class AgySessionWorker {
           }
         }
         this.activeTurnPromptStartMs = performance.now();
-        const rawPrompt = this.transport!.prompt({
+        const promptParams = {
           sessionId: this.sessionId,
           model: this.model,
-          prompt: promptBlocks,
-        });
+          prompt: finalizeOutboundPromptBlocks(promptBlocks, configSnapshot, this.availableSlashCommands),
+        };
+        this.observeFinalizedOutbound('prompt', promptParams);
+        const rawPrompt = this.transport!.prompt(promptParams);
         const clearPrompt = () => {
           if (this.inFlightPromptPromise === rawPrompt) {
             this.inFlightPromptPromise = null;
             this.promptLog = undefined;
+            this.broker?.cancelAllPending("Model turn ended");
+            this.awaitingTools.clear();
+            this.unemittedToolCalls = [];
           }
         };
         void rawPrompt.then(clearPrompt, clearPrompt);
@@ -1139,8 +1409,8 @@ export class AgySessionWorker {
       stopLogPolling = this.pollPromptLog();
 
       const raceCandidates: Promise<unknown>[] = [
-        this.inFlightPromptPromise,
         softErrorPromise,
+        this.inFlightPromptPromise,
         toolBatchPromise,
       ];
       if (abortPromise) {
@@ -1167,6 +1437,8 @@ export class AgySessionWorker {
             upstreamStatus: 429,
             ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
             rawError: flushed.quotaError.message,
+            source: "acp_cli_warning",
+            engine: "acp",
           });
         }
       }
@@ -1195,6 +1467,8 @@ export class AgySessionWorker {
               code: "SOFT_ERROR",
               upstreamStatus: 502,
               rawError: "EMPTY_OR_THOUGHT_ONLY_RESPONSE",
+              category: "empty_response",
+              engine: "acp",
             },
           );
         }
@@ -1240,24 +1514,7 @@ export class AgySessionWorker {
           }
         }
         if (stepUsageResult && stepUsageResult.steps.length > 0) {
-          const sum = sumStepUsage(stepUsageResult.steps);
-          const promptInput = sum.input + sum.read;
-          const cachedTokens = Math.min(sum.read, promptInput);
-          const candidatesTokenCount = sum.output;
-          const thoughtsTokenCount = sum.thinking;
-          const totalTokenCount = promptInput + sum.output + sum.thinking + sum.write;
-          normalizedUsage = {
-            usageMetadata: {
-              promptTokenCount: promptInput,
-              candidatesTokenCount,
-              thoughtsTokenCount,
-              totalTokenCount,
-              ...(cachedTokens > 0 ? { cachedContentTokenCount: cachedTokens } : {}),
-              ...(sum.write > 0 ? { cacheCreationTokenCount: sum.write } : {}),
-            },
-            cachedTokens,
-            cacheHit: cachedTokens > 0,
-          };
+          normalizedUsage = buildTurnUsageFromSteps(stepUsageResult.steps);
           if (this.sessionId) {
             this.stepUsageCursorState = {
               sessionId: this.sessionId,
@@ -1289,12 +1546,14 @@ export class AgySessionWorker {
         modelSelection: { ...this.modelSelection },
       };
     } catch (err) {
+      // A broker call may still be waiting for its batch notification.
+      if ((this.broker?.pendingCount ?? 0) > 0) callbacks?.onToolCall?.();
       const selection = { ...this.modelSelection };
       const timings = { ...this.activeTurnTimings };
       if ((err instanceof WorkerError && err.code === "CANCELLED") || signal?.aborted) {
         await this.resetAndClose();
         this.onSessionStateChange?.(null);
-        const cancelled = new WorkerError("Request cancelled", { code: "CANCELLED" });
+        const cancelled = new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
         throw Object.assign(cancelled, { timings, modelSelection: selection });
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -1312,9 +1571,12 @@ export class AgySessionWorker {
         await this.resetAndClose();
         return await this.executePrompt(request, callbacks, signal, true, targetModel);
       }
+      const classifiedFallback = classifyUpstreamError(msg);
       const error = err instanceof WorkerError ? err : new WorkerError(
         msg,
-        classifyUpstreamError(msg) ?? { code: "TRANSPORT_ERROR", rawError: msg },
+        classifiedFallback
+          ? { ...classifiedFallback, source: "acp_transport", engine: "acp" }
+          : { code: "TRANSPORT_ERROR", rawError: msg, source: "acp_transport", engine: "acp" },
       );
       const keepsParkedStep =
         error.code !== "MODEL_SELECTION_FAILED" &&
@@ -1364,7 +1626,7 @@ export class AgySessionWorker {
   ): Promise<boolean> {
     if (signal?.aborted) {
       await this.resetAndClose();
-      throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+      throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
     }
     this.activeTurnTimings.coldStart = true;
     this.activeTurnTimings.sessionResumed = false;
@@ -1394,11 +1656,11 @@ export class AgySessionWorker {
       if (prewarmed) {
         await closeAgyTransport(prewarmed.transport, prewarmed.logFile).catch(() => {});
       }
-      throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+      throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
     }
 
     const declarations = applySensitiveFilterToTools(
-      collectToolDeclarations(request),
+      selectToolDeclarations(request),
       config,
     );
 
@@ -1409,7 +1671,11 @@ export class AgySessionWorker {
     if (sanitized.tools.length > 0) {
       this.broker = new SessionToolBroker({
         tools: sanitized.tools,
+        homeDir: this.account.homeDir,
+        workspaceDir: this.workspaceDir,
+        extraSlashCommands: () => this.availableSlashCommands,
         onBatchReady: (calls) => {
+          this.activeTurnCallbacks?.onToolCall?.();
           this.resetIdleTimer();
           for (const call of calls) {
             this.awaitingTools.set(call.id, call);
@@ -1420,7 +1686,7 @@ export class AgySessionWorker {
                 functionCall: {
                   id: call.id,
                   name: call.name,
-                  args: call.args,
+                  args: restoreSlashCommands(call.args, this.availableSlashCommands),
                 },
               };
               this.activeTurnParts.push(part);
@@ -1450,7 +1716,7 @@ export class AgySessionWorker {
       !canReuseRecycled &&
       prewarmed !== null &&
       prewarmed.transport.isAlive() &&
-      (prewarmed.envHomeDir === undefined || prewarmed.envHomeDir === this.account.homeDir) &&
+      prewarmed.envHomeDir === this.account.homeDir &&
       prewarmed.boundProxyUrl === effectiveProxy;
 
     if (canReuseRecycled) {
@@ -1476,7 +1742,7 @@ export class AgySessionWorker {
         const reach = await checkProxyReachable(effectiveProxy);
         if (signal?.aborted) {
           await this.resetAndClose();
-          throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+          throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
         }
         if (!reach.ok) {
           await this.resetAndClose();
@@ -1485,6 +1751,9 @@ export class AgySessionWorker {
             {
               code: "TRANSPORT_ERROR",
               rawError: reach.error,
+              source: "acp_transport",
+              stage: "spawn",
+              engine: "acp",
             },
           );
         }
@@ -1512,6 +1781,11 @@ export class AgySessionWorker {
           {
             code: "SOFT_ERROR",
             upstreamStatus: 503,
+            source: "acp_local_limit",
+            stage: "spawn",
+            category: "local_rate_limit",
+            accountImpact: "none",
+            engine: "acp",
           },
         );
       }
@@ -1544,7 +1818,7 @@ export class AgySessionWorker {
       });
       if (signal?.aborted) {
         await this.resetAndClose();
-        throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+        throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
       }
       this.initCaps = initCaps;
     }
@@ -1554,21 +1828,19 @@ export class AgySessionWorker {
     const nextSensitiveFingerprint = computeSensitiveFilterFingerprint(config);
     const incoming = request.contents ?? [];
 
-    const systemText = applySensitiveFilterToText(
-      extractTextFromContent(request.systemInstruction),
-      config,
-      'system',
+    const cleanedSystemText = finalizeSystemPromptAppend(
+      extractTextFromContent(request.systemInstruction), config, this.availableSlashCommands,
     );
     const supportsSystemAppend = Boolean(
       (initCaps as unknown as { raw?: { agentCapabilities?: { _meta?: { antigravity?: { systemPrompt?: { append?: boolean } } } } } })
         ?.raw?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append ?? true
     );
     const meta =
-      systemText.trim().length > 0 && supportsSystemAppend
+      cleanedSystemText.trim().length > 0 && supportsSystemAppend
         ? {
             antigravity: {
               systemPrompt: {
-                append: systemText,
+                append: cleanedSystemText,
               },
             },
           }
@@ -1596,7 +1868,7 @@ export class AgySessionWorker {
       if (Date.now() - persisted.updatedAt > this.sessionTtlMs) return false;
       if (!supportsResume) return false;
       if (typeof this.transport?.resumeSession !== "function") return false;
-      if (persisted.accountId && persisted.accountId !== this.account.id) return false;
+      if (!matchesAcpSessionIdentity(persisted, this.account, effectiveProxy)) return false;
       if (nextSensitiveFingerprint !== (persisted.sensitiveFilterFingerprint ?? "")) {
         return false;
       }
@@ -1624,7 +1896,8 @@ export class AgySessionWorker {
         }
       } else {
         for (let i = 0; i < persisted.committedHashes.length; i++) {
-          if (hashJson(incoming[i]) !== persisted.committedHashes[i]) {
+          const expected = persisted.committedHashes[i];
+          if (hashJson(incoming[i]) !== expected && legacyHashJson(incoming[i]) !== expected) {
             return false;
           }
         }
@@ -1670,20 +1943,19 @@ export class AgySessionWorker {
       let resumedSessionId: string | null = null;
       this.resumingSession = true;
       try {
-        resumed = await this.transport!.resumeSession({
-          sessionId: persisted.sessionId,
-          ...sessionParams,
-        }) ?? {};
+        const resumeParams = { sessionId: persisted.sessionId, ...sessionParams };
+        this.observeFinalizedOutbound('resumeSession', resumeParams);
+        resumed = await this.transport!.resumeSession(resumeParams) ?? {};
         if (signal?.aborted) {
           await this.resetAndClose();
-          throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+          throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
         }
         resumedSessionId = resumed.sessionId || persisted.sessionId;
         this.sessionId = resumedSessionId;
         await this.selectModel(resumed, sessionParams);
         if (signal?.aborted) {
           await this.resetAndClose();
-          throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+          throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
         }
       } catch (err) {
         if (err instanceof WorkerError && err.code === "CANCELLED") {
@@ -1732,12 +2004,13 @@ export class AgySessionWorker {
     }
 
     const newSessionStart = performance.now();
+    this.observeFinalizedOutbound('newSession', sessionParams);
     const session = await this.transport!.newSession(sessionParams).finally(() => {
       this.activeTurnTimings.sessionSetupMs = roundMs(performance.now() - newSessionStart);
     });
     if (signal?.aborted) {
       await this.resetAndClose();
-      throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+      throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
     }
 
     if (!session || typeof session.sessionId !== "string" || session.sessionId.trim().length === 0) {
@@ -1751,7 +2024,7 @@ export class AgySessionWorker {
     await this.selectModel(session, supportsResume ? sessionParams : undefined);
     if (signal?.aborted) {
       await this.resetAndClose();
-      throw new WorkerError("Request cancelled", { code: "CANCELLED" });
+      throw new WorkerError("Request cancelled", { code: "CANCELLED", engine: "acp" });
     }
     this.systemInstructionHash = nextSysHash;
     this.toolsHash = nextToolsHash;
@@ -1772,7 +2045,7 @@ export class AgySessionWorker {
     if (!this.model || initialModel === this.model) return;
     const { sessionId, transport } = this;
     if (!sessionId || !transport?.setModel) {
-      throw new WorkerError(`ACP cannot select the requested model ${this.model}`, { code: "MODEL_SELECTION_FAILED" });
+      throw new WorkerError(`ACP cannot select the requested model ${this.model}`, { code: "MODEL_SELECTION_FAILED", engine: "acp" });
     }
 
     const started = performance.now();
@@ -1784,17 +2057,20 @@ export class AgySessionWorker {
         throw new WorkerError(`ACP could not switch to the requested model ${this.model}`, {
           code: "MODEL_SELECTION_FAILED",
           rawError: err instanceof Error ? err.message : String(err),
+          engine: "acp",
         });
       }
       this.modelSelection = { confirmedModel: reportedModel(result), modelSelectionAcknowledged: true };
       // Some ACP versions acknowledge set_model without returning the selected ID.
       if (!this.modelSelection.confirmedModel && initialModel && verifyParams && transport.resumeSession) {
         this.verifyingModel = true;
-        const verified = await transport.resumeSession({ ...verifyParams, sessionId }, 5_000)
+        const verificationParams = { ...verifyParams, sessionId };
+        this.observeFinalizedOutbound('resumeSession', verificationParams);
+        const verified = await transport.resumeSession(verificationParams, 5_000)
           .catch(() => undefined)
           .finally(() => { this.verifyingModel = false; });
         if (verified?.sessionId && verified.sessionId !== sessionId) {
-          throw new WorkerError('ACP returned a different session while verifying model selection', { code: "MODEL_SELECTION_FAILED" });
+          throw new WorkerError('ACP returned a different session while verifying model selection', { code: "MODEL_SELECTION_FAILED", engine: "acp" });
         }
         this.modelSelection.confirmedModel = reportedModel(verified);
       }
@@ -1807,7 +2083,7 @@ export class AgySessionWorker {
   private assertSelectedModel(): void {
     const actual = this.modelSelection.confirmedModel;
     if (actual && this.model && actual !== this.model) {
-      throw new WorkerError(`ACP reported model ${actual} for requested model ${this.model}`, { code: "MODEL_SELECTION_FAILED" });
+      throw new WorkerError(`ACP reported model ${actual} for requested model ${this.model}`, { code: "MODEL_SELECTION_FAILED", engine: "acp" });
     }
   }
 
@@ -1856,7 +2132,7 @@ export class AgySessionWorker {
         if (isApiErrorNotice || isCliWarning || isRetry429Hint) {
           const classified = classifyUpstreamError(text);
           if (classified?.code === "QUOTA_EXHAUSTED") {
-            this.handleInternal429Retry(text, classified);
+            this.handleInternal429Retry(text, classified, "acp_cli_warning");
             return;
           }
           if (isApiErrorNotice) {
@@ -1865,6 +2141,7 @@ export class AgySessionWorker {
               upstreamStatus: 502,
             };
             if (!this.activeTurnParts.some(isEffectiveOutputPart)) {
+              this.pendingErrorSource = "acp_cli_warning";
               this.abortTurnImmediately(text, fallbackClassified);
             }
             return;
@@ -1875,6 +2152,7 @@ export class AgySessionWorker {
             classified &&
             FAST_ABORT_ERROR_CODES.has(classified.code)
           ) {
+            this.pendingErrorSource = "acp_cli_warning";
             this.abortTurnImmediately(text, classified);
             return;
           }
@@ -1892,6 +2170,7 @@ export class AgySessionWorker {
               guarded.quotaError.retryAfterSec !== undefined
                 ? guarded.quotaError.retryAfterSec * 1000
                 : undefined;
+            this.pendingErrorSource = "acp_cli_warning";
             this.abortTurnImmediately(guarded.quotaError.message, {
               code: "QUOTA_EXHAUSTED",
               upstreamStatus: 429,
@@ -1917,7 +2196,29 @@ export class AgySessionWorker {
       return;
     }
 
+    if (type === "available_commands_update") {
+      const list = Array.isArray(update.availableCommands)
+        ? update.availableCommands
+        : Array.isArray(update.commands)
+          ? update.commands
+          : [];
+      for (const item of list) {
+        const rawName =
+          typeof item === "string"
+            ? item
+            : item && typeof item === "object" && typeof (item as { name?: unknown }).name === "string"
+              ? (item as { name: string }).name
+              : "";
+        const normalized = rawName.trim().replace(/^\/+/, "").toLowerCase();
+        if (normalized) {
+          this.availableSlashCommands.add(normalized);
+        }
+      }
+      return;
+    }
+
     if (type === "tool_call" || type === "tool_call_update") {
+      this.activeTurnCallbacks?.onToolCall?.();
       this.resetIdleTimer();
       return;
     }
@@ -1934,7 +2235,7 @@ export class AgySessionWorker {
         upstreamStatus: 502,
       };
       if (classified.code === "QUOTA_EXHAUSTED") {
-        if (this.handleInternal429Retry(msg, classified)) {
+        if (this.handleInternal429Retry(msg, classified, "acp_error_frame")) {
           return;
         }
       }
@@ -1942,9 +2243,11 @@ export class AgySessionWorker {
         classified.code === "CAPACITY_UNAVAILABLE" ||
         classified.code === "TRANSPORT_ERROR"
       ) {
+        this.pendingErrorSource = "acp_error_frame";
         this.abortTurnImmediately(msg, classified);
         return;
       }
+      this.pendingErrorSource = "acp_error_frame";
       this.scheduleSoftErrorCutoff(msg, classified);
     }
   }
@@ -1952,6 +2255,7 @@ export class AgySessionWorker {
   private handleInternal429Retry(
     rawText: string,
     classified: { code: WorkerErrorCode; upstreamStatus: number; retryAfterMs?: number },
+    source: ErrorSource = "acp_error_frame",
   ): boolean {
     this.internal429RetryCount += 1;
     if (this.activeTurnParts.some(isEffectiveOutputPart)) {
@@ -1968,6 +2272,8 @@ export class AgySessionWorker {
       upstreamStatus: classified.upstreamStatus,
       retryAfterMs: classified.retryAfterMs,
       rawError: rawText,
+      source,
+      engine: "acp",
     });
     const abort = this.activeSoftErrorAbort;
     this.activeSoftErrorAbort = undefined;
@@ -2013,6 +2319,7 @@ export class AgySessionWorker {
         for (const line of complete.toString("utf8", 0, lastNewline).split("\n")) {
           const detail = AGY_RETRY_LOG_RE.exec(line)?.[1];
           if (detail && /code 429\b/i.test(detail) && /resource has been exhausted/i.test(detail)) {
+            this.pendingErrorSource = "acp_cli_warning";
             this.abortTurnImmediately(`RESOURCE_EXHAUSTED: ${detail}`, {
               code: "QUOTA_EXHAUSTED",
               upstreamStatus: 429,
@@ -2054,6 +2361,7 @@ export class AgySessionWorker {
           .find((l) => classifyUpstreamError(l)?.code === "CAPACITY_UNAVAILABLE") ??
         this.stderrBuffer.trim();
       this.stderrBuffer = "";
+      this.pendingErrorSource = "acp_stderr";
       this.abortTurnImmediately(line, classified);
     }
   }
@@ -2062,12 +2370,16 @@ export class AgySessionWorker {
     rawText: string,
     classified: { code: WorkerErrorCode; upstreamStatus: number; retryAfterMs?: number },
   ): void {
+    const source = this.pendingErrorSource ?? "acp_transport";
+    this.pendingErrorSource = undefined;
     this.clearSoftErrorTimer();
     const err = new WorkerError(rawText, {
       code: classified.code,
       upstreamStatus: classified.upstreamStatus,
       retryAfterMs: classified.retryAfterMs,
       rawError: rawText,
+      source,
+      engine: "acp",
     });
     const abort = this.activeSoftErrorAbort;
     this.activeSoftErrorAbort = undefined;
@@ -2079,6 +2391,8 @@ export class AgySessionWorker {
     rawText: string,
     classified: { code: WorkerErrorCode; upstreamStatus: number; retryAfterMs?: number },
   ): void {
+    const source = this.pendingErrorSource ?? "acp_error_frame";
+    this.pendingErrorSource = undefined;
     if (this.softErrorTimer) return;
     this.softErrorTimer = setTimeout(() => {
       this.softErrorTimer = null;
@@ -2087,6 +2401,8 @@ export class AgySessionWorker {
         upstreamStatus: classified.upstreamStatus,
         retryAfterMs: classified.retryAfterMs,
         rawError: rawText,
+        source,
+        engine: "acp",
       });
       void this.resetAndClose();
       this.activeSoftErrorAbort?.(err);
@@ -2108,6 +2424,8 @@ export class AgySessionWorker {
       const err = new WorkerError("Stream idle timeout", {
         code: "TIMEOUT",
         upstreamStatus: 504,
+        category: "timeout",
+        engine: "acp",
       });
       const abort = this.activeSoftErrorAbort;
       void this.resetAndClose();
@@ -2132,6 +2450,9 @@ export class AgySessionWorker {
         new WorkerError(`agy worker exited (${code}): ${stderr}`, {
           ...classified,
           rawError: stderr,
+          source: "acp_exit",
+          exitCode: code,
+          engine: "acp",
         }),
       );
     }
@@ -2173,6 +2494,7 @@ export class AgySessionWorker {
     this.internal429RetryCount = 0;
     this.stderrBuffer = "";
     this.stderrAbortTriggered = false;
+    this.pendingErrorSource = undefined;
     this.unemittedToolCalls = [];
     this.activeToolBatchResolve = undefined;
     this.awaitingTools.clear();
@@ -2183,8 +2505,10 @@ export class AgySessionWorker {
     this.systemInstructionHash = "";
     this.toolsHash = "";
     this.sensitiveFilterFingerprint = "";
+    this.lastCanReuseMissReason = undefined;
     this.mcpToOriginal.clear();
     this.registeredTools = [];
+    this.availableSlashCommands.clear();
     this.persistedSession = null;
     this.stickyKey = undefined;
     this.onSessionStateChange = undefined;
@@ -2214,6 +2538,7 @@ export class AgySessionWorker {
     this.internal429RetryCount = 0;
     this.stderrBuffer = "";
     this.stderrAbortTriggered = false;
+    this.pendingErrorSource = undefined;
     this.unemittedToolCalls = [];
     this.activeToolBatchResolve = undefined;
     this.awaitingTools.clear();
@@ -2224,7 +2549,9 @@ export class AgySessionWorker {
     this.systemInstructionHash = "";
     this.toolsHash = "";
     this.sensitiveFilterFingerprint = "";
+    this.lastCanReuseMissReason = undefined;
     this.registeredTools = [];
+    this.availableSlashCommands.clear();
 
     if (this.broker) {
       this.broker.cancelAllPending("Worker reset");

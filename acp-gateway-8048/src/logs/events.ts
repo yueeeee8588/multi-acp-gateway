@@ -169,6 +169,15 @@ export class EventBus {
     return log;
   }
 
+  getRequest(requestId: string): RequestLog | null {
+    this.ensureInitialized();
+    return this.recentRequests.get(requestId) ?? store.getRequestLogById(requestId);
+  }
+
+  isRequestRunning(requestId: string): boolean {
+    return this.getRequest(requestId)?.state === 'running';
+  }
+
   finishRequest(
     requestId: string,
     update: {
@@ -182,21 +191,63 @@ export class EventBus {
     }
   ): RequestLog | null {
     this.ensureInitialized();
-    const log = this.recentRequests.get(requestId);
+    const log = this.recentRequests.get(requestId) ?? store.getRequestLogById(requestId);
     if (!log) return null;
+    if (log.state !== 'running') {
+      return log;
+    }
 
     log.state = update.state;
     if (update.httpStatus !== undefined) log.httpStatus = update.httpStatus;
-    log.durationMs = update.durationMs ?? Date.now() - log.startedAt;
+    log.durationMs = update.durationMs ?? Math.max(0, Date.now() - log.startedAt);
     if (update.inputTokens !== undefined) log.inputTokens = update.inputTokens;
     if (update.outputTokens !== undefined) log.outputTokens = update.outputTokens;
     if (update.cacheHit !== undefined) log.cacheHit = update.cacheHit;
     if (update.cachedTokens !== undefined) log.cachedTokens = update.cachedTokens;
 
+    this.recentRequests.set(requestId, log);
     store.upsertRequestLog(log);
     store.pruneOldRequestLogs(getMaxLogsRetained());
+    this.trimMemoryCache();
     this.emit('request:finish', log);
     return log;
+  }
+
+  ensureRequestFinished(
+    requestId: string,
+    fallbackUpdate: {
+      state: RequestLog['state'];
+      httpStatus?: number;
+      durationMs?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+      cacheHit?: boolean;
+      cachedTokens?: number;
+    }
+  ): RequestLog | null {
+    const current = this.getRequest(requestId);
+    if (!current) return null;
+    if (current.state !== 'running') return current;
+    return this.finishRequest(requestId, fallbackUpdate);
+  }
+
+  reconcileOrphanRunningRequests(nowMs = Date.now()): number {
+    const updated = store.reconcileOrphanRunningRequests(nowMs);
+    if (this.initialized) {
+      for (const log of this.recentRequests.values()) {
+        if (log.state === 'running') {
+          log.state = 'failed';
+          log.httpStatus = log.httpStatus ?? 503;
+          log.durationMs = log.durationMs ?? Math.max(0, nowMs - log.startedAt);
+          this.emit('request:finish', log);
+        }
+      }
+    }
+    if (updated > 0) {
+      store.pruneOldRequestLogs(getMaxLogsRetained());
+      this.trimMemoryCache();
+    }
+    return updated;
   }
 
   getRecentRequests(limit = 100): RequestLog[] {
@@ -212,10 +263,18 @@ export class EventBus {
 
   private trimMemoryCache(): void {
     const max = getMaxLogsRetained();
-    while (this.recentRequests.size > max) {
-      const oldestKey = this.recentRequests.keys().next().value;
-      if (!oldestKey) break;
-      this.recentRequests.delete(oldestKey);
+    let nonRunningCount = 0;
+    for (const log of this.recentRequests.values()) {
+      if (log.state !== 'running') {
+        nonRunningCount += 1;
+      }
+    }
+    if (nonRunningCount <= max) return;
+    for (const [id, log] of this.recentRequests) {
+      if (nonRunningCount <= max) break;
+      if (log.state === 'running') continue;
+      this.recentRequests.delete(id);
+      nonRunningCount -= 1;
     }
   }
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isToolImageData } from '../acp/tool-result-content';
 import {
   computeSessionHash,
   countInlineImages,
@@ -7,6 +8,7 @@ import {
 import type {
   GeminiContent,
   GeminiFunctionDeclaration,
+  GeminiFunctionResponsePart,
   GeminiGenerateRequest,
   GeminiGenerateResponse,
   GeminiPart,
@@ -148,27 +150,33 @@ function readHeaderCaseInsensitive(
   return '';
 }
 
-function extractToolResultContent(content: unknown): string {
-  if (content === undefined || content === null) {
-    return '';
-  }
-  if (typeof content === 'string') {
-    return content;
-  }
-  if (Array.isArray(content)) {
-    const chunks: string[] = [];
-    for (const item of content) {
-      if (isPlainObject(item) && item.type === 'text' && typeof item.text === 'string') {
-        chunks.push(item.text);
-      } else if (typeof item === 'string') {
-        chunks.push(item);
-      } else if (item !== null && item !== undefined) {
-        chunks.push(JSON.stringify(item));
+function extractToolResultContent(content: unknown, fieldPath: string): {
+  text: string; parts?: GeminiFunctionResponsePart[];
+} {
+  if (content === undefined || content === null) return { text: "" };
+  if (typeof content === "string") return { text: content };
+  if (!Array.isArray(content)) return { text: JSON.stringify(content) };
+  const parts: GeminiFunctionResponsePart[] = [];
+  const text: string[] = [];
+  let hasImage = false;
+  for (const [index, item] of content.entries()) {
+    if (item == null) continue;
+    if (isPlainObject(item) && item.type === "image") {
+      const source = isPlainObject(item.source) ? item.source : {};
+      const inlineData = { mimeType: source.media_type, data: source.data };
+      if (source.type !== "base64" || !isToolImageData(inlineData)) {
+        throw new AnthropicProtocolError(400, "invalid_request_error", fieldPath + "[" + index + "].source must contain a base64 image");
       }
+      parts.push({ inlineData });
+      hasImage = true;
+    } else {
+      const chunk = typeof item === "string" ? item :
+        isPlainObject(item) && item.type === "text" && typeof item.text === "string" ? item.text : JSON.stringify(item);
+      parts.push({ text: chunk });
+      text.push(chunk);
     }
-    return chunks.join('\n');
   }
-  return JSON.stringify(content);
+  return { text: text.join("\n"), ...(hasImage ? { parts } : {}) };
 }
 
 export interface ConvertedAnthropicRequest {
@@ -391,15 +399,16 @@ export function convertAnthropicToGeminiRequest(
                 `messages[${i}].content[${j}] tool_result must include tool_use_id`
               );
             }
-            const resultContent = extractToolResultContent(block.content);
+            const resultContent = extractToolResultContent(block.content, `messages[${i}].content[${j}].content`);
             parts.push({
               functionResponse: {
                 id: block.tool_use_id,
                 name: toolNameMap.get(block.tool_use_id) ?? block.tool_use_id,
                 response: {
-                  content: resultContent,
+                  content: resultContent.text,
                   ...(block.is_error === true ? { is_error: true } : {}),
                 },
+                ...(resultContent.parts ? { parts: resultContent.parts } : {}),
               },
             });
             break;

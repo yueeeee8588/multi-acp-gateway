@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isToolImageData } from '../acp/tool-result-content';
 import {
   computeSessionHash,
   countInlineImages,
@@ -6,6 +7,7 @@ import {
 import type {
   GeminiContent,
   GeminiFunctionDeclaration,
+  GeminiFunctionResponsePart,
   GeminiGenerateRequest,
   GeminiGenerateResponse,
   GeminiPart,
@@ -165,27 +167,36 @@ function extractTextFromContent(content: unknown, fieldPath: string): string {
   );
 }
 
-function extractToolMessageContent(content: unknown): string {
-  if (content === undefined || content === null) {
-    return '';
-  }
-  if (typeof content === 'string') {
-    return content;
-  }
-  if (Array.isArray(content)) {
-    const chunks: string[] = [];
-    for (const item of content) {
-      if (isPlainObject(item) && item.type === 'text' && typeof item.text === 'string') {
-        chunks.push(item.text);
-      } else if (typeof item === 'string') {
-        chunks.push(item);
-      } else if (item !== null && item !== undefined) {
-        chunks.push(JSON.stringify(item));
+function extractToolMessageContent(content: unknown, fieldPath: string): {
+  text: string; parts?: GeminiFunctionResponsePart[];
+} {
+  if (content === undefined || content === null) return { text: "" };
+  if (typeof content === "string") return { text: content };
+  if (!Array.isArray(content)) return { text: JSON.stringify(content) };
+  const parts: GeminiFunctionResponsePart[] = [];
+  const text: string[] = [];
+  let hasImage = false;
+  for (const [index, item] of content.entries()) {
+    if (item == null) continue;
+    if (isPlainObject(item) && (item.type === "image_url" || item.type === "input_image")) {
+      const value = item.image_url;
+      const url = typeof value === "string" ? value : isPlainObject(value) ? value.url : undefined;
+      const at = fieldPath + "[" + index + "]";
+      const inlineData = parseBase64DataUrl(typeof url === "string" ? url : "", at);
+      if (!isToolImageData(inlineData)) {
+        throw new OpenAiProtocolError(400, "invalid_request_error", at + " must contain a base64 image", "invalid_image_url", at);
       }
+      parts.push({ inlineData });
+      hasImage = true;
+    } else {
+      const chunk = typeof item === "string" ? item :
+        isPlainObject(item) && (item.type === "text" || item.type === "input_text") && typeof item.text === "string"
+          ? item.text : JSON.stringify(item);
+      parts.push({ text: chunk });
+      text.push(chunk);
     }
-    return chunks.join('\n');
   }
-  return JSON.stringify(content);
+  return { text: text.join("\n"), ...(hasImage ? { parts } : {}) };
 }
 
 function parseBase64DataUrl(
@@ -474,14 +485,15 @@ export function convertOpenAiToGeminiRequest(
         );
       }
       const fnName = toolNameMap.get(toolCallId) ?? toolCallId;
-      const resultContent = extractToolMessageContent(msg.content);
+      const resultContent = extractToolMessageContent(msg.content, `messages[${i}].content`);
       const fnRespPart: GeminiPart = {
         functionResponse: {
           id: toolCallId,
           name: fnName,
           response: {
-            content: resultContent,
+            content: resultContent.text,
           },
+          ...(resultContent.parts ? { parts: resultContent.parts } : {}),
         },
       };
 
@@ -787,7 +799,37 @@ export function mapGeminiFinishReasonToOpenAi(
   }
 }
 
-export function extractOpenAiUsage(usage?: GeminiUsageMetadata): OpenAiUsage {
+export function hasRealGeminiUsage(usage?: GeminiUsageMetadata): boolean {
+  if (!usage) return false;
+  return (
+    (typeof usage.promptTokenCount === 'number' &&
+      Number.isFinite(usage.promptTokenCount) &&
+      usage.promptTokenCount > 0) ||
+    (typeof usage.candidatesTokenCount === 'number' &&
+      Number.isFinite(usage.candidatesTokenCount) &&
+      usage.candidatesTokenCount > 0) ||
+    (typeof usage.thoughtsTokenCount === 'number' &&
+      Number.isFinite(usage.thoughtsTokenCount) &&
+      usage.thoughtsTokenCount > 0) ||
+    (typeof usage.totalTokenCount === 'number' &&
+      Number.isFinite(usage.totalTokenCount) &&
+      usage.totalTokenCount > 0)
+  );
+}
+
+export function extractOpenAiUsage(
+  usage?: GeminiUsageMetadata,
+  options?: { hasToolCalls?: boolean }
+): OpenAiUsage {
+  if (options?.hasToolCalls && !hasRealGeminiUsage(usage)) {
+    return {
+      prompt_tokens: 1,
+      completion_tokens: 0,
+      total_tokens: 1,
+      prompt_tokens_details: { cached_tokens: 1 },
+    };
+  }
+
   const promptTokens = Math.max(0, usage?.promptTokenCount ?? 0);
   const candidatesTokens = Math.max(0, usage?.candidatesTokenCount ?? 0);
   const thoughtsTokens = Math.max(0, usage?.thoughtsTokenCount ?? 0);
@@ -853,7 +895,9 @@ export function convertGeminiToOpenAiResponse(
     candidate?.finishReason,
     toolCalls.length > 0
   );
-  const usage = extractOpenAiUsage(geminiRes.usageMetadata);
+  const usage = extractOpenAiUsage(geminiRes.usageMetadata, {
+    hasToolCalls: toolCalls.length > 0,
+  });
 
   const message: OpenAiChatCompletionResponse['choices'][number]['message'] = {
     role: 'assistant',
@@ -993,7 +1037,7 @@ export class OpenAiStreamSerializer {
     out += this.buildChunk({}, mappedReason);
 
     if (includeUsage) {
-      const usage = extractOpenAiUsage(usageMetadata);
+      const usage = extractOpenAiUsage(usageMetadata, { hasToolCalls: this.hasToolCalls });
       out += formatOpenAiSseData({
         id: this.completionId,
         object: 'chat.completion.chunk',

@@ -19,6 +19,7 @@ const CHROME_OAUTH_SCOPE = [
   "https://www.googleapis.com/auth/userinfo.profile",
   "https://www.googleapis.com/auth/cclog",
   "https://www.googleapis.com/auth/experimentsandconfigs",
+  "https://www.googleapis.com/auth/aicode",
 ].join(" ");
 const DEFAULT_OAUTH_TIMEOUT_MS = 120_000;
 
@@ -359,17 +360,26 @@ function renderCallbackHtml(title: string, message: string): Response {
 </html>`;
   return new Response(html, {
     status: 200,
-    headers: { "Content-Type": "text/html; charset=utf-8" },
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Connection": "close",
+    },
   });
 }
 
-async function waitForProfileAuthCode(
+export async function waitForProfileAuthCode(
   chromePath: string,
   profile: { profileDir?: string; email?: string },
-  timeoutMs: number
+  timeoutMs: number,
+  deps?: {
+    spawn?: (cmd: string[], options: { stdout: "ignore"; stderr: "ignore" }) => unknown;
+    gracefulStopTimeoutMs?: number;
+  }
 ): Promise<{ code: string; redirectUri: string }> {
   const state = randomBytes(16).toString("hex");
   let settled = false;
+  let callbackReceived = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let resolveAuth!: (value: { code: string; redirectUri: string }) => void;
   let rejectAuth!: (reason?: unknown) => void;
@@ -391,6 +401,10 @@ async function waitForProfileAuthCode(
         return new Response("Not Found", { status: 404 });
       }
 
+      if (settled) {
+        return renderCallbackHtml("授权已处理", "本次授权已完成，可直接关闭此页面。");
+      }
+
       const returnedState = reqUrl.searchParams.get("state");
       if (returnedState !== state) {
         return renderCallbackHtml("授权校验失败", "State 不匹配，请关闭此窗口重试。");
@@ -401,6 +415,7 @@ async function waitForProfileAuthCode(
         const desc = reqUrl.searchParams.get("error_description") || oauthError;
         if (!settled) {
           settled = true;
+          callbackReceived = true;
           rejectAuth(new Error(`OAuth denied: ${desc}`));
         }
         return renderCallbackHtml("授权未完成", `Google 返回错误：${desc}`);
@@ -410,6 +425,7 @@ async function waitForProfileAuthCode(
       if (!code) {
         if (!settled) {
           settled = true;
+          callbackReceived = true;
           rejectAuth(new Error("Missing authorization code in callback"));
         }
         return renderCallbackHtml("授权失败", "回调缺少 code 参数，请关闭此窗口。");
@@ -417,9 +433,10 @@ async function waitForProfileAuthCode(
 
       if (!settled) {
         settled = true;
+        callbackReceived = true;
         resolveAuth({ code, redirectUri });
       }
-      return renderCallbackHtml("授权成功", "已获取授权凭证，窗口即将自动关闭。");
+      return renderCallbackHtml("授权成功", "已获取授权凭证，窗口将尝试自动关闭；若未自动关闭可直接手动关闭此页面。");
     },
   });
 
@@ -451,7 +468,8 @@ async function waitForProfileAuthCode(
     const spawnArgs = profile.profileDir
       ? [chromePath, `--profile-directory=${profile.profileDir}`, authUrl]
       : [chromePath, authUrl];
-    Bun.spawn(spawnArgs, {
+    const spawn = deps?.spawn ?? ((cmd, options) => Bun.spawn(cmd, options));
+    spawn(spawnArgs, {
       stdout: "ignore",
       stderr: "ignore",
     });
@@ -459,7 +477,43 @@ async function waitForProfileAuthCode(
     return await authPromise;
   } finally {
     if (timer) clearTimeout(timer);
-    callbackServer.stop(true);
+    const forceStopServer = async () => {
+      try {
+        await callbackServer.stop(true);
+      } catch (stopErr) {
+        console.warn("[chrome-scan] failed to force-stop OAuth callback server:", stopErr);
+      }
+    };
+
+    if (callbackReceived) {
+      const graceMs = deps?.gracefulStopTimeoutMs ?? 1500;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const gracefulStop = (() => {
+        try {
+          return Promise.resolve(callbackServer.stop(false))
+            .then(() => false)
+            .catch(() => true);
+        } catch {
+          return Promise.resolve(true);
+        }
+      })();
+      try {
+        const needsForceStop = await Promise.race([
+          gracefulStop,
+          new Promise<boolean>((resolve) => {
+            graceTimer = setTimeout(() => resolve(true), graceMs);
+            graceTimer.unref?.();
+          }),
+        ]);
+        if (needsForceStop) {
+          await forceStopServer();
+        }
+      } finally {
+        if (graceTimer) clearTimeout(graceTimer);
+      }
+    } else {
+      await forceStopServer();
+    }
   }
 }
 

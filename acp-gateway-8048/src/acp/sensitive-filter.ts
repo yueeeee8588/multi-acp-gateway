@@ -73,21 +73,19 @@ function replaceWildcardOnLine(
   line: string,
   parsed: ParsedWildcardPattern,
   replacement: string,
-  patterns: RegExp[],
+  caseInsensitive: boolean,
 ): string {
-  const findLiteral = (index: number, from: number): number => {
-    const pattern = patterns[index];
-    if (!pattern) return line.indexOf(parsed.literals[index]!, from);
-    pattern.lastIndex = from;
-    return pattern.exec(line)?.index ?? -1;
-  };
+  const haystack = caseInsensitive ? line.toLowerCase() : line;
+  const needles = caseInsensitive
+    ? parsed.literals.map((lit) => lit.toLowerCase())
+    : parsed.literals;
 
   let cursor = 0;
   let result = '';
   let changed = false;
 
   while (cursor <= line.length) {
-    const firstIdx = findLiteral(0, cursor);
+    const firstIdx = haystack.indexOf(needles[0]!, cursor);
     if (firstIdx === -1) {
       if (!changed) return line;
       result += line.slice(cursor);
@@ -95,15 +93,15 @@ function replaceWildcardOnLine(
     }
 
     const matchStart = parsed.startsWithWildcard ? cursor : firstIdx;
-    let pos = firstIdx + parsed.literals[0]!.length;
+    let pos = firstIdx + needles[0]!.length;
     let matched = true;
-    for (let i = 1; i < parsed.literals.length; i++) {
-      const idx = findLiteral(i, pos);
+    for (let i = 1; i < needles.length; i++) {
+      const idx = haystack.indexOf(needles[i]!, pos);
       if (idx === -1) {
         matched = false;
         break;
       }
-      pos = idx + parsed.literals[i]!.length;
+      pos = idx + needles[i]!.length;
     }
 
     if (!matched) {
@@ -136,10 +134,6 @@ function applyWildcardRule(
     return text;
   }
 
-  // Literal-only expressions preserve the original string offsets in case-insensitive matches.
-  const patterns = caseInsensitive
-    ? parsed.literals.map((literal) => new RegExp(escapeRegExp(literal), 'gi'))
-    : [];
   let out = '';
   let lineStart = 0;
   let i = 0;
@@ -147,7 +141,7 @@ function applyWildcardRule(
     const ch = text.charCodeAt(i);
     if (ch === 13 || ch === 10) {
       const line = text.slice(lineStart, i);
-      out += replaceWildcardOnLine(line, parsed, replacement, patterns);
+      out += replaceWildcardOnLine(line, parsed, replacement, caseInsensitive);
       const sepStart = i;
       if (ch === 13 && i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
         i += 2;
@@ -161,7 +155,7 @@ function applyWildcardRule(
     }
   }
   if (lineStart <= text.length) {
-    out += replaceWildcardOnLine(text.slice(lineStart), parsed, replacement, patterns);
+    out += replaceWildcardOnLine(text.slice(lineStart), parsed, replacement, caseInsensitive);
   }
   return out;
 }

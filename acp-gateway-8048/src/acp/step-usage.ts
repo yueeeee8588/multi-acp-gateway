@@ -8,7 +8,8 @@
 // Older stores record each completed model call in table `steps`, with
 // step_type 15 and status 3 (done), the counts in Protobuf field 9 of
 // `metadata` (2 uncached input, 3 output, 4 cache write, 5 cache read,
-// 9 thinking). Summed over a prompt they equal the ACP total exactly.
+// 9 thinking). Turn usage takes the context window from the last model call
+// and accumulates output and thinking across the calls.
 // Any failure here returns null and the caller keeps its estimate.
 
 import { Database, constants } from "bun:sqlite";
@@ -456,4 +457,30 @@ export function sumStepUsage(steps: StepUsageCounts[]): StepUsageCounts {
     total.thinking += s.thinking;
   }
   return total;
+}
+
+// Steps arrive in ascending idx order.
+export function buildTurnUsageFromSteps(steps: StepUsageCounts[]) {
+  if (steps.length === 0) return null;
+
+  const latest = steps[steps.length - 1];
+  const sum = sumStepUsage(steps);
+  const promptTokenCount = latest.input + latest.read;
+  const cachedTokens = Math.min(latest.read, promptTokenCount);
+  const candidatesTokenCount = sum.output;
+  const thoughtsTokenCount = sum.thinking;
+  const totalTokenCount = promptTokenCount + candidatesTokenCount + thoughtsTokenCount + latest.write;
+
+  return {
+    usageMetadata: {
+      promptTokenCount,
+      candidatesTokenCount,
+      thoughtsTokenCount,
+      totalTokenCount,
+      ...(cachedTokens > 0 ? { cachedContentTokenCount: cachedTokens } : {}),
+      ...(latest.write > 0 ? { cacheCreationTokenCount: latest.write } : {}),
+    },
+    cachedTokens,
+    cacheHit: cachedTokens > 0,
+  };
 }

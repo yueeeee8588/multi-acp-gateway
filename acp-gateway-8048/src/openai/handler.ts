@@ -1,11 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { isSuggestionModeRequest } from '../acp/suggestion-guard';
-import { WorkerError } from '../acp/worker';
+import {
+  MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN,
+  WorkerError,
+  formatCleanReasonText,
+  isEmptyOrThoughtOnlyError,
+  isLocalRateLimitError,
+  sanitizeDiagnosticText,
+  type AccountImpact,
+  type ErrorSource,
+  type ErrorStage,
+} from '../engine/errors';
 import { getConfig } from '../config/settings';
 import { eventBus } from '../logs/events';
 import {
   applyGenerationConfigGuardrails,
   getModelLimitsMap,
+  isStatelessGeminiRequest,
+  mergePhaseTimings,
   type GeminiHandlerDeps,
   type SchedulerSelectResult,
   type WorkerHandle,
@@ -28,6 +40,7 @@ import {
   convertOpenAiToGeminiRequest,
   formatOpenAiSseData,
   getOpenAiErrorInfo,
+  hasRealGeminiUsage,
   resolveOpenAiSessionKey,
   type OpenAiErrorType,
 } from './protocol';
@@ -101,20 +114,40 @@ function hasEffectiveContent(chunk: GeminiGenerateResponse, includeThought: bool
   return false;
 }
 
+function responseHasToolCalls(response?: GeminiGenerateResponse): boolean {
+  for (const cand of response?.candidates ?? []) {
+    for (const part of cand.content?.parts ?? []) {
+      if (part?.functionCall) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isLocationUnsupportedError(reasonCode?: string, reasonText?: string): boolean {
   if (reasonCode === 'LOCATION_UNSUPPORTED') return true;
   if (!reasonText) return false;
-  return /location[_ ]is[_ ]not[_ ]supported|location[_ ]unsupported/i.test(reasonText);
+  return /\b(?:user\s+)?location[_ ]is[_ ]not[_ ]supported\b|location[_ ]unsupported|\bnot[_ ](?:currently[_ ])?available[_ ]in[_ ]your[_ ](?:country|region|location)\b|\b(?:country|region)[_ ]is[_ ]not[_ ]supported\b|\bunsupported[_ ](?:country|region|location)\b|地区不支持|当前地区不可用|所在地区不受支持/i.test(
+    reasonText
+  );
 }
 
 function getNoRetryHeaders(
   status: number,
   reasonCode?: string,
-  reasonText?: string
+  reasonText?: string,
+  rawError?: string
 ): Record<string, string> | undefined {
-  if (isLocationUnsupportedError(reasonCode, reasonText)) return undefined;
+  if (
+    isLocationUnsupportedError(reasonCode, reasonText) ||
+    isLocationUnsupportedError(reasonCode, rawError)
+  ) {
+    return undefined;
+  }
   if (
     status === 403 ||
+    reasonCode === 'CONTENT_FILTER' ||
     reasonCode === 'VALIDATION_REQUIRED' ||
     reasonCode === 'RESTRICTED' ||
     reasonCode === 'ACCOUNT_DISABLED_REFUSED'
@@ -126,40 +159,76 @@ function getNoRetryHeaders(
 
 function classifyError(err: unknown): {
   status: number;
+  upstreamStatus?: number;
   reasonCode: string;
   reasonText: string;
+  rawError?: string;
   isQuotaError: boolean;
+  isLocalRateLimit: boolean;
+  accountImpact?: AccountImpact;
+  errorSource?: ErrorSource;
+  errorStage?: ErrorStage;
+  exitCode?: number | null;
+  signal?: string | null;
   retryable: boolean;
   retryAfterMs?: number;
 } {
   const message = err instanceof Error ? err.message : String(err);
   if (err instanceof WorkerError) {
-    const status =
-      err.upstreamStatus ??
-      (err.code === 'QUOTA_EXHAUSTED'
-        ? 429
-        : err.code === 'CAPACITY_UNAVAILABLE'
-          ? 503
-          : err.code === 'AUTH_REQUIRED'
-            ? 401
-            : err.code === 'VALIDATION_REQUIRED' ||
-                err.code === 'RESTRICTED' ||
-                (err.code as string) === 'ACCOUNT_DISABLED_REFUSED'
-              ? 403
-              : err.code === 'CANCELLED'
-                ? 499
-                : err.code === 'TIMEOUT'
-                  ? 504
-                  : 502);
-    const isQuotaError = err.code === 'QUOTA_EXHAUSTED' || status === 429;
+    if (isLocalRateLimitError(err)) {
+      const reasonCode = 'LOCAL_RATE_LIMITED';
+      return {
+        status: 503,
+        upstreamStatus: err.upstreamStatus ?? 503,
+        reasonCode,
+        reasonText: formatCleanReasonText(err, reasonCode),
+        rawError: sanitizeDiagnosticText(err.rawError ?? err.message, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN),
+        isQuotaError: false,
+        isLocalRateLimit: true,
+        accountImpact: 'none',
+        errorSource: err.source,
+        errorStage: err.stage,
+        exitCode: err.exitCode,
+        signal: err.signal,
+        retryable: true,
+        retryAfterMs: err.retryAfterMs,
+      };
+    }
+
+    const isContentFilter = err.code === 'CONTENT_FILTER';
+    const isLocationError =
+      isLocationUnsupportedError(err.code, message) ||
+      isLocationUnsupportedError(err.code, err.rawError);
+    const status = isContentFilter
+      ? 400
+      : (err.upstreamStatus ??
+        (err.code === 'QUOTA_EXHAUSTED'
+          ? 429
+          : err.code === 'CAPACITY_UNAVAILABLE'
+            ? 503
+            : err.code === 'AUTH_REQUIRED'
+              ? 401
+              : err.code === 'VALIDATION_REQUIRED' ||
+                  err.code === 'RESTRICTED' ||
+                  (err.code as string) === 'ACCOUNT_DISABLED_REFUSED'
+                ? 403
+                : err.code === 'CANCELLED'
+                  ? 499
+                  : err.code === 'TIMEOUT'
+                    ? 504
+                    : 502));
+    const isQuotaError =
+      err.code === 'QUOTA_EXHAUSTED' || (status === 429 && err.code !== 'SOFT_ERROR');
     // 账号级模型清单拉取失败（CLI 拉不到 availableModels 时报 Unknown model ID）不是"请求本身非法"，
     // 换一个号往往就能成功，因此允许按可重试处理，由调用方决定最多再试几个号。
     const modelSelectionRecoverable =
       err.code === 'MODEL_SELECTION_FAILED' &&
       /unknown model id/i.test(`${message} ${err.rawError ?? ''}`);
     const retryable =
+      !isContentFilter &&
       (err.code !== 'MODEL_SELECTION_FAILED' || modelSelectionRecoverable) &&
-      (isQuotaError ||
+      (isLocationError ||
+        isQuotaError ||
         err.code === 'CAPACITY_UNAVAILABLE' ||
         err.code === 'AUTH_REQUIRED' ||
         err.code === 'VALIDATION_REQUIRED' ||
@@ -172,54 +241,59 @@ function classifyError(err: unknown): {
         status === 502 ||
         status === 503 ||
         status === 504);
+    const reasonCode = isQuotaError
+      ? 'RESOURCE_EXHAUSTED'
+      : err.code === 'CAPACITY_UNAVAILABLE'
+        ? 'UNAVAILABLE'
+        : err.code;
+    const accountImpact = isContentFilter
+      ? 'none'
+      : isLocationError && err.accountImpact === 'account_restricted'
+        ? 'family_short'
+        : err.accountImpact;
     return {
       status,
-      reasonCode: isQuotaError
-        ? 'RESOURCE_EXHAUSTED'
-        : err.code === 'CAPACITY_UNAVAILABLE'
-          ? 'UNAVAILABLE'
-          : err.code,
-      reasonText: message.slice(0, 300),
+      upstreamStatus: status,
+      reasonCode,
+      reasonText: formatCleanReasonText(err, reasonCode),
+      rawError: sanitizeDiagnosticText(err.rawError ?? err.message, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN),
       isQuotaError,
+      isLocalRateLimit: false,
+      accountImpact,
+      errorSource: err.source,
+      errorStage: err.stage,
+      exitCode: err.exitCode,
+      signal: err.signal,
       retryable,
       retryAfterMs: err.retryAfterMs,
     };
   }
-  const lower = message.toLowerCase();
-  const status =
-    (err as { statusCode?: number; status?: number })?.statusCode ??
-    (err as { status?: number })?.status ??
-    (lower.includes('429') || lower.includes('quota') || lower.includes('resource_exhausted')
-      ? 429
-      : lower.includes('401') || lower.includes('403') || lower.includes('auth')
-        ? 403
-        : 500);
-
-  const isQuotaError =
-    status === 429 ||
-    lower.includes('quota') ||
-    lower.includes('rate limit') ||
-    lower.includes('resource_exhausted');
-
+  const record = err !== null && typeof err === 'object'
+    ? err as { statusCode?: unknown; status?: unknown }
+    : undefined;
+  // Only HTTP error statuses are valid here; arbitrary status values can break Response construction.
+  const status = [record?.statusCode, record?.status].find((value): value is number =>
+    typeof value === 'number' && Number.isInteger(value) && value >= 400 && value <= 599
+  ) ?? 500;
+  const isQuotaError = status === 429;
   const retryable =
     isQuotaError ||
     status === 502 ||
     status === 503 ||
     status === 504 ||
-    lower.includes('timeout') ||
-    lower.includes('econnreset') ||
-    lower.includes('eof') ||
-    lower.includes('socket hang up') ||
-    lower.includes('terminated') ||
-    lower.includes('epipe') ||
-    lower.includes('etimedout') ||
-    lower.includes('fetch failed');
+    /\b(?:timeout|econnreset|eof|socket hang up|terminated|epipe|etimedout|fetch failed)\b/i.test(message);
 
+  const reasonCode = isQuotaError ? 'RESOURCE_EXHAUSTED' : status === 403 ? 'PERMISSION_DENIED' : 'INTERNAL';
   return {
     status,
-    reasonCode: isQuotaError ? 'RESOURCE_EXHAUSTED' : status === 403 ? 'PERMISSION_DENIED' : 'INTERNAL',
-    reasonText: message.slice(0, 300),
+    upstreamStatus: status,
+    reasonCode,
+    reasonText: formatCleanReasonText(err, reasonCode),
+    rawError: sanitizeDiagnosticText(message, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN),
     isQuotaError,
+    isLocalRateLimit: false,
+    accountImpact: 'none',
+    errorSource: 'unknown',
     retryable,
   };
 }
@@ -392,6 +466,15 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
       startedAt,
     });
 
+    const finalizeRequestOnCleanup = () => {
+      eventBus.ensureRequestFinished(
+        requestId,
+        abortController.signal.aborted
+          ? { state: 'cancelled', httpStatus: 499 }
+          : { state: 'failed', httpStatus: 500 }
+      );
+    };
+
     const excludeAccountIds: string[] = [];
     let nonQuotaSwitches = 0;
     let quotaSwitches = 0;
@@ -399,10 +482,12 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
     let attemptIndex = 0;
     let earliestRetryAt: number | undefined;
     let selectedAccountLabel = '';
-    let lastClassifiedFailure: { status: number; reasonCode: string; reasonText: string } | null = null;
+    let lastClassifiedFailure: ReturnType<typeof classifyError> | undefined;
     let pendingThoughtOnlyAccount: AccountRecord | null = null;
     let sameAccountThoughtRetryUsed = false;
     let cancellationLogged = false;
+    let cachedIsStateless: boolean | undefined;
+    let cachedEstimatedTokens: number | undefined;
     const cancelRequest = () => {
       if (!cancellationLogged) {
         cancellationLogged = true;
@@ -430,12 +515,22 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
         let selection: SchedulerSelectResult;
         let sameAccountRetryAccount: AccountRecord | null = null;
         try {
-          selection = await deps.scheduler!.selectAccount({
-            family: model,
-            sessionHash,
-            excludeAccountIds,
-            signal: abortController.signal,
-          });
+          const selectPromise = Promise.resolve(
+            deps.scheduler!.selectAccount({
+              family: model,
+              sessionHash,
+              excludeAccountIds,
+              signal: abortController.signal,
+            })
+          );
+          // Overlap pure local read-only preprocessing with scheduler pacing/settling wait.
+          if (cachedIsStateless === undefined) {
+            cachedIsStateless = isStatelessGeminiRequest(parsedReq);
+          }
+          if (cachedEstimatedTokens === undefined) {
+            cachedEstimatedTokens = estimateTokens(parsedReq);
+          }
+          selection = await selectPromise;
         } catch (err) {
           if (abortController.signal.aborted) return cancelRequest();
           eventBus.finishRequest(requestId, { state: 'failed', httpStatus: 500 });
@@ -509,7 +604,8 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
                       getNoRetryHeaders(
                         lastClassifiedFailure.status,
                         lastClassifiedFailure.reasonCode,
-                        lastClassifiedFailure.reasonText
+                        lastClassifiedFailure.reasonText,
+                        lastClassifiedFailure.rawError
                       )
                     ),
                   };
@@ -544,7 +640,8 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
                 getNoRetryHeaders(
                   lastClassifiedFailure.status,
                   lastClassifiedFailure.reasonCode,
-                  lastClassifiedFailure.reasonText
+                  lastClassifiedFailure.reasonText,
+                  lastClassifiedFailure.rawError
                 )
               ),
             };
@@ -553,7 +650,8 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
               const noRetryHeaders = getNoRetryHeaders(
                 lastClassifiedFailure.status,
                 lastClassifiedFailure.reasonCode,
-                lastClassifiedFailure.reasonText
+                lastClassifiedFailure.reasonText,
+                lastClassifiedFailure.rawError
               );
               if (noRetryHeaders) {
                 eventBus.finishRequest(requestId, {
@@ -581,16 +679,35 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
             );
             const retryAfter = Number.isFinite(nextRetryAfter) ? nextRetryAfter : 60;
             if (
-              lastClassifiedFailure?.status === 503 ||
-              lastClassifiedFailure?.reasonCode === 'UNAVAILABLE'
+              lastClassifiedFailure &&
+              !lastClassifiedFailure.isQuotaError &&
+              (lastClassifiedFailure.status === 503 || lastClassifiedFailure.reasonCode === 'UNAVAILABLE')
             ) {
+              const terminalCode = lastClassifiedFailure.reasonCode === 'LOCAL_RATE_LIMITED'
+                ? 'local_rate_limited'
+                : 'service_unavailable';
               eventBus.finishRequest(requestId, { state: 'failed', httpStatus: 503 });
               return {
                 errorResponse: openAiJsonError(
                   503,
                   lastClassifiedFailure.reasonText || 'Upstream model capacity unavailable across all accounts',
                   'server_error',
-                  'service_unavailable',
+                  terminalCode,
+                  { 'Retry-After': String(retryAfter) }
+                ),
+              };
+            }
+            if (lastClassifiedFailure && !lastClassifiedFailure.isQuotaError && lastClassifiedFailure.status >= 500) {
+              const reasonCode = typeof lastClassifiedFailure.reasonCode === 'string'
+                ? lastClassifiedFailure.reasonCode.trim().toLowerCase() || undefined
+                : undefined;
+              eventBus.finishRequest(requestId, { state: 'failed', httpStatus: lastClassifiedFailure.status });
+              return {
+                errorResponse: openAiJsonError(
+                  lastClassifiedFailure.status,
+                  lastClassifiedFailure.reasonText || 'Upstream request failed across all accounts',
+                  'server_error',
+                  reasonCode,
                   { 'Retry-After': String(retryAfter) }
                 ),
               };
@@ -617,15 +734,14 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
         }
         const phaseTimingsMs: PhaseTimingsMs = {
           queue: Date.now() - queueStart,
+          ...(selection.pacingPlannedMs !== undefined ? { pacingPlannedMs: selection.pacingPlannedMs } : {}),
+          ...(selection.pacingActualMs !== undefined ? { pacingActualMs: selection.pacingActualMs } : {}),
         };
 
         let worker: WorkerHandle | null = null;
         const acquireStart = Date.now();
         try {
-          const isStateless =
-            (!parsedReq.tools || parsedReq.tools.length === 0) &&
-            parsedReq.contents?.length === 1 &&
-            (parsedReq.contents[0]?.role ?? 'user') === 'user';
+          const isStateless = (cachedIsStateless ??= isStatelessGeminiRequest(parsedReq));
           worker = await deps.workerPool!.acquire({
             account,
             sessionHash,
@@ -639,6 +755,7 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
 
           const genStart = Date.now();
           let firstEventRecorded = false;
+          let sawToolCallChunk = false;
           const response = await worker.generate({
             model,
             request: parsedReq,
@@ -650,36 +767,44 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
                 firstEventRecorded = true;
                 phaseTimingsMs.firstEvent = Date.now() - genStart;
               }
+              if (responseHasToolCalls(chunk)) {
+                sawToolCallChunk = true;
+              }
               onChunk?.(chunk);
             },
           });
 
-          if (abortController.signal.aborted) return cancelRequest();
-
           phaseTimingsMs.total = Date.now() - queueStart;
-          if (response.timings) {
-            Object.assign(phaseTimingsMs, response.timings);
-          }
+          mergePhaseTimings(phaseTimingsMs, response.timings);
+          if (abortController.signal.aborted) return cancelRequest();
 
           const attempt: RequestAttempt = {
             index: attemptIndex++,
             accountId: account.id,
             accountLabel: account.label,
+            ...(worker.engine ? { engine: worker.engine } : {}),
             requestedModel,
             ...response.modelSelection,
             outcome: 'success',
             upstreamStatus: 200,
             phaseTimingsMs,
           };
-          const inputTokens =
-            response.usageMetadata?.promptTokenCount ?? estimateTokens(parsedReq);
+          const isToolHandoffWithoutUsage =
+            (sawToolCallChunk || responseHasToolCalls(response)) &&
+            !hasRealGeminiUsage(response.usageMetadata);
+          const inputTokens = isToolHandoffWithoutUsage
+            ? 1
+            : (response.usageMetadata?.promptTokenCount ?? (cachedEstimatedTokens ??= estimateTokens(parsedReq)));
+          const reportedCachedTokens = isToolHandoffWithoutUsage
+            ? 1
+            : (response.cachedTokens ?? response.usageMetadata?.cachedContentTokenCount);
           const cachedTokens =
-            typeof response.cachedTokens === 'number'
+            typeof reportedCachedTokens === 'number'
               ? Math.max(
                   0,
                   Math.min(
-                    Number.isFinite(response.cachedTokens) ? response.cachedTokens : 0,
-                    inputTokens ?? response.cachedTokens
+                    Number.isFinite(reportedCachedTokens) ? reportedCachedTokens : 0,
+                    inputTokens ?? reportedCachedTokens
                   )
                 )
               : undefined;
@@ -695,6 +820,13 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
           response.usageMetadata = {
             ...usage,
             promptTokenCount: inputTokens,
+            ...(isToolHandoffWithoutUsage
+              ? {
+                  candidatesTokenCount: usage.candidatesTokenCount ?? 0,
+                  totalTokenCount:
+                    1 + (usage.candidatesTokenCount ?? 0) + (usage.thoughtsTokenCount ?? 0),
+                }
+              : {}),
             ...(cachedTokens !== undefined && cachedTokens > 0
               ? { cachedContentTokenCount: cachedTokens }
               : {}),
@@ -717,36 +849,46 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
         } catch (err) {
           phaseTimingsMs.total = Date.now() - queueStart;
           const workerError = err instanceof WorkerError ? err : undefined;
-          if (workerError?.timings) Object.assign(phaseTimingsMs, workerError.timings);
+          const errTimings =
+            workerError?.timings ??
+            (err && typeof err === 'object' && 'timings' in err
+              ? (err as { timings?: Partial<PhaseTimingsMs> }).timings
+              : undefined);
+          mergePhaseTimings(phaseTimingsMs, errTimings);
           const classified = classifyError(err);
-          lastClassifiedFailure = {
-            status: classified.status,
-            reasonCode: classified.reasonCode,
-            reasonText: classified.reasonText,
-          };
+          lastClassifiedFailure = classified;
           const attempt: RequestAttempt = {
             index: attemptIndex++,
             accountId: account.id,
             accountLabel: account.label,
+            engine: worker?.engine ?? workerError?.engine,
             requestedModel,
             ...workerError?.modelSelection,
             outcome: abortController.signal.aborted ? 'cancelled' : 'failed',
-            upstreamStatus: classified.status,
+            upstreamStatus: classified.upstreamStatus ?? classified.status,
             reasonCode: classified.reasonCode,
             reasonText: classified.reasonText,
-            rawError:
-              workerError?.rawError ??
-              (err instanceof Error ? err.stack ?? err.message : String(err)),
+            errorSource: classified.errorSource,
+            errorStage: classified.errorStage,
+            exitCode: classified.exitCode,
+            signal: classified.signal,
+            rawError: classified.rawError,
             phaseTimingsMs,
           };
           eventBus.recordAttempt(requestId, attempt);
 
+          if (abortController.signal.aborted || classified.reasonCode === 'CANCELLED') {
+            return cancelRequest();
+          }
+
           if (
-            classified.status === 429 ||
-            classified.status === 403 ||
-            classified.reasonCode === 'VALIDATION_REQUIRED' ||
-            classified.reasonCode === 'RESTRICTED' ||
-            classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED'
+            !classified.isLocalRateLimit &&
+            classified.accountImpact !== 'none' &&
+            (classified.status === 429 ||
+              classified.status === 403 ||
+              classified.reasonCode === 'VALIDATION_REQUIRED' ||
+              classified.reasonCode === 'RESTRICTED' ||
+              classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED')
           ) {
             deps.scheduler!.abandonSession?.(sessionHash, model);
           }
@@ -754,12 +896,9 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
           const noRetryHeaders = getNoRetryHeaders(
             classified.status,
             classified.reasonCode,
-            classified.reasonText
+            classified.reasonText,
+            classified.rawError
           );
-
-          if (abortController.signal.aborted || classified.reasonCode === 'CANCELLED') {
-            return cancelRequest();
-          }
           if (classified.reasonCode === 'MODEL_SELECTION_FAILED' && !classified.retryable) {
             eventBus.finishRequest(requestId, { state: 'failed', httpStatus: classified.status });
             return {
@@ -789,26 +928,36 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
             }
           }
 
-          if (
-            workerError?.rawError === 'EMPTY_OR_THOUGHT_ONLY_RESPONSE' &&
-            !sameAccountThoughtRetryUsed
-          ) {
+          if (isEmptyOrThoughtOnlyError(err) && !sameAccountThoughtRetryUsed) {
             pendingThoughtOnlyAccount = account;
           }
 
-          const failResult = deps.scheduler!.reportFailure?.({
-            accountId: account.id,
-            family: model,
-            status: classified.status,
-            reasonCode: classified.reasonCode,
-            errorMessage: classified.reasonText,
-            isQuotaError: classified.isQuotaError,
-            retryAfterMs: classified.retryAfterMs,
-          });
+          const failResult =
+            !classified.isLocalRateLimit && classified.accountImpact !== 'none'
+              ? deps.scheduler!.reportFailure?.({
+                  accountId: account.id,
+                  family: model,
+                  status: classified.status,
+                  reasonCode: classified.reasonCode,
+                  errorMessage: classified.reasonText,
+                  rawError: classified.rawError,
+                  isQuotaError: classified.isQuotaError,
+                  isLocalRateLimit: classified.isLocalRateLimit,
+                  accountImpact: classified.accountImpact,
+                  errorSource: classified.errorSource,
+                  errorStage: classified.errorStage,
+                  retryAfterMs: classified.retryAfterMs,
+                })
+              : undefined;
           if (failResult?.retryAfterSeconds !== undefined) {
             const retryAt = Date.now() + failResult.retryAfterSeconds * 1000;
             earliestRetryAt = Math.min(earliestRetryAt ?? Infinity, retryAt);
           }
+
+          const contentFilterType =
+            classified.reasonCode === 'CONTENT_FILTER' ? ('invalid_request_error' as const) : undefined;
+          const contentFilterCode =
+            classified.reasonCode === 'CONTENT_FILTER' ? 'content_filter' : undefined;
 
           if (hasEmittedFirstChunk?.()) {
             eventBus.finishRequest(requestId, {
@@ -819,8 +968,8 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
               errorResponse: openAiJsonError(
                 classified.status,
                 classified.reasonText,
-                undefined,
-                undefined,
+                contentFilterType,
+                contentFilterCode,
                 noRetryHeaders
               ),
             };
@@ -839,28 +988,29 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
               errorResponse: openAiJsonError(
                 classified.status,
                 classified.reasonText,
-                undefined,
-                undefined,
+                contentFilterType,
+                contentFilterCode,
                 noRetryHeaders
               ),
             };
           }
 
           const isAccountFailoverError =
-            classified.isQuotaError ||
-            classified.status === 401 ||
-            classified.status === 402 ||
-            classified.status === 403 ||
-            classified.status === 429 ||
-            classified.reasonCode === 'QUOTA_EXHAUSTED' ||
-            classified.reasonCode === 'RESOURCE_EXHAUSTED' ||
-            classified.reasonCode === 'AUTH_REQUIRED' ||
-            classified.reasonCode === 'RESTRICTED' ||
-            classified.reasonCode === 'VALIDATION_REQUIRED' ||
-            classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED';
+            !classified.isLocalRateLimit &&
+            (classified.isQuotaError ||
+              classified.status === 401 ||
+              classified.status === 402 ||
+              classified.status === 403 ||
+              classified.status === 429 ||
+              classified.reasonCode === 'QUOTA_EXHAUSTED' ||
+              classified.reasonCode === 'RESOURCE_EXHAUSTED' ||
+              classified.reasonCode === 'AUTH_REQUIRED' ||
+              classified.reasonCode === 'RESTRICTED' ||
+              classified.reasonCode === 'VALIDATION_REQUIRED' ||
+              classified.reasonCode === 'ACCOUNT_DISABLED_REFUSED');
 
           const getQuotaRetryHeaders = (): Record<string, string> | undefined => {
-            if (classified.status !== 429 && !classified.isQuotaError) {
+            if (classified.isLocalRateLimit || (classified.status !== 429 && !classified.isQuotaError)) {
               return undefined;
             }
             const seconds =
@@ -891,7 +1041,7 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
             };
           }
 
-          if (classified.isQuotaError) {
+          if (!classified.isLocalRateLimit && classified.isQuotaError) {
             quotaSwitches += 1;
             if (quotaSwitches > config.maxQuotaAccountSwitches) {
               const retryHeaders =
@@ -925,10 +1075,13 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
             }
           }
         } finally {
-          if (worker) {
-            deps.workerPool!.release(worker);
+          try {
+            if (worker) {
+              deps.workerPool!.release(worker);
+            }
+          } finally {
+            releaseLease?.();
           }
-          releaseLease?.();
         }
       }
     };
@@ -951,6 +1104,7 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
           },
         });
       } finally {
+        finalizeRequestOnCleanup();
         inFlight.delete(requestId);
         req.signal?.removeEventListener('abort', onReqAbort);
       }
@@ -1187,6 +1341,7 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
         executionFinished = true;
         executionError = err;
         clearEarlyReleaseTimer();
+        finalizeRequestOnCleanup();
         if (!firstSettled) {
           firstSettled = true;
           if (earlyReleased) {
@@ -1301,6 +1456,7 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
             clearInterval(pingTimer);
             pingTimer = null;
           }
+          finalizeRequestOnCleanup();
           inFlight.delete(requestId);
           req.signal?.removeEventListener('abort', onReqAbort);
           if (!streamClosed) {
@@ -1332,6 +1488,7 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
         pingTimer = null;
       }
       abortController.abort();
+      finalizeRequestOnCleanup();
       inFlight.delete(requestId);
       req.signal?.removeEventListener('abort', onReqAbort);
     }
@@ -1340,6 +1497,7 @@ export function createOpenAiHandler(deps: OpenAiHandlerDeps = {}) {
     clearEarlyReleaseTimer();
     abortController.signal.removeEventListener('abort', onFirstAbort);
     if (!firstOutcome.ok) {
+      finalizeRequestOnCleanup();
       inFlight.delete(requestId);
       req.signal?.removeEventListener('abort', onReqAbort);
       return firstOutcome.errorResponse;

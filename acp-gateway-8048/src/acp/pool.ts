@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import {
   AgySessionWorker,
-  type AcpSessionSnapshot,
   closeAgyTransport,
   defaultTransportFactory,
+  type AcpSessionSnapshot,
   type AcpTransport,
   type AcpTransportFactory,
   type PrewarmedTransportOptions,
@@ -179,16 +179,16 @@ export class AcpWorkerPool {
     account: AccountRecord,
     model: string,
     request: GeminiGenerateRequest,
-    sessionKey: string | undefined,
-    options: AcpWorkerAcquireOptions,
-  ): WorkerLease | Promise<WorkerLease>;
+    sessionKey?: string,
+    options?: undefined,
+  ): WorkerLease;
   acquireWorker(
     account: AccountRecord,
     model: string,
     request: GeminiGenerateRequest,
-    sessionKey?: string,
-    options?: undefined,
-  ): WorkerLease;
+    sessionKey: string | undefined,
+    options: AcpWorkerAcquireOptions,
+  ): Promise<WorkerLease>;
   acquireWorker(
     account: AccountRecord,
     model: string,
@@ -244,12 +244,12 @@ export class AcpWorkerPool {
       }
     }
     if (entry && !entry.inUse && (!stateless || this.isQuiescent(entry.worker)) &&
-      entry.worker.canReuse(request, undefined, account, model)) {
+      entry.worker.canReuse(request, undefined, account, model, { allowPartialToolResults: true })) {
       entry.worker.setRequestedModel(model);
       if (matchedEntryKey !== primaryKey) {
         this.entries.delete(matchedEntryKey);
+        entry.model = model;
       }
-      entry.model = model;
       return this.leaseEntry(primaryKey, entry);
     }
 
@@ -275,11 +275,23 @@ export class AcpWorkerPool {
             this.entries.delete(candidateKey);
             candidate.stateless = false;
             candidate.model = model;
-            const persistence: SessionPersistence = { stickyKey, enabled: true, currentMirroredLegacyKey: null };
+            const persistence: SessionPersistence = {
+              stickyKey,
+              enabled: true,
+              currentMirroredLegacyKey: null,
+            };
             candidate.persistence = persistence;
-            candidate.worker.bindSessionPersistence(stickyKey, (snapshot) => {
-              this.persistSession(persistence, account.id, model, legacySessionKey, snapshot);
-            });
+            candidate.worker.bindSessionPersistence(
+              stickyKey,
+              this.createSessionStateHandler(
+                persistence,
+                account.id,
+                model,
+                stickyKey,
+                legacyStickyKey,
+                legacySessionKey,
+              ),
+            );
             candidate.worker.setRequestedModel(model);
             return this.leaseEntry(primaryKey, candidate);
           }
@@ -339,8 +351,8 @@ export class AcpWorkerPool {
       this.retireWorker(old.worker);
     }
     const isPrimarySlot = !stateless && !useOverflow;
-    const persistence: SessionPersistence | undefined = isPrimarySlot
-      ? { stickyKey, enabled: true, currentMirroredLegacyKey: null }
+    const persistence = isPrimarySlot
+      ? { stickyKey, enabled: true, currentMirroredLegacyKey: null as string | null }
       : undefined;
     const persistedSession = persistence
       ? (store.getAcpSession(stickyKey) ?? store.getAcpSession(legacyStickyKey) ?? undefined)
@@ -373,7 +385,14 @@ export class AcpWorkerPool {
           }
         : undefined,
       onSessionStateChange: persistence
-        ? (snapshot) => this.persistSession(persistence, account.id, model, legacySessionKey, snapshot)
+        ? this.createSessionStateHandler(
+            persistence,
+            account.id,
+            model,
+            stickyKey,
+            legacyStickyKey,
+            legacySessionKey,
+          )
         : undefined,
     });
 
@@ -394,49 +413,56 @@ export class AcpWorkerPool {
     return lease;
   }
 
-  private persistSession(
-    persistence: SessionPersistence, accountId: string, model: string, legacySessionKey: string,
-    snapshot: AcpSessionSnapshot | null,
-  ): void {
-    const { stickyKey } = persistence;
-    const legacyStickyKey = `${accountId}:${model}:${legacySessionKey}`;
-    if (!persistence.enabled) return;
-    if (snapshot) {
-      const activeModel = snapshot.model ?? model;
-      const record = {
-        stickyKey,
-        sessionId: snapshot.sessionId,
-        accountId,
-        model: activeModel,
-        systemHash: snapshot.systemHash,
-        toolsHash: snapshot.toolsHash,
-        sensitiveFilterFingerprint: snapshot.sensitiveFilterFingerprint ?? "",
-        committedHashes: snapshot.committedHashes,
-        committedNormalized: snapshot.committedNormalized ?? [],
-        committedSummaries: snapshot.committedSummaries ?? [],
-        midTurn: snapshot.midTurn ?? false,
-        committedCount: snapshot.committedCount ?? snapshot.committedHashes.length,
-        midTurnMeta: snapshot.midTurnMeta ?? null,
-        updatedAt: snapshot.updatedAt,
-      };
-      store.upsertAcpSession(record);
-      const compatLegacyKey = `${accountId}:${activeModel}:${legacySessionKey}`;
-      store.upsertAcpSession({
-        ...record,
-        stickyKey: compatLegacyKey,
-      });
-      persistence.currentMirroredLegacyKey = compatLegacyKey;
-    } else {
-      store.deleteAcpSession(stickyKey);
-      store.deleteAcpSession(legacyStickyKey);
-      if (
-        persistence.currentMirroredLegacyKey &&
-        persistence.currentMirroredLegacyKey !== legacyStickyKey
-      ) {
-        store.deleteAcpSession(persistence.currentMirroredLegacyKey);
+  /** Build the store persistence/invalidation callback for a primary stateful slot. */
+  private createSessionStateHandler(
+    persistence: SessionPersistence,
+    accountId: string,
+    model: string,
+    stickyKey: string,
+    legacyStickyKey: string,
+    legacySessionKey: string,
+  ): (snapshot: AcpSessionSnapshot | null) => void {
+    return (snapshot) => {
+      if (!persistence.enabled) return;
+      if (snapshot) {
+        const activeModel = snapshot.model ?? model;
+        const record = {
+          stickyKey,
+          sessionId: snapshot.sessionId,
+          accountId,
+          homeDir: snapshot.homeDir,
+          proxy: snapshot.proxy,
+          model: activeModel,
+          systemHash: snapshot.systemHash,
+          toolsHash: snapshot.toolsHash,
+          sensitiveFilterFingerprint: snapshot.sensitiveFilterFingerprint ?? "",
+          committedHashes: snapshot.committedHashes,
+          committedNormalized: snapshot.committedNormalized ?? [],
+          committedSummaries: snapshot.committedSummaries ?? [],
+          midTurn: snapshot.midTurn ?? false,
+          committedCount: snapshot.committedCount ?? snapshot.committedHashes.length,
+          midTurnMeta: snapshot.midTurnMeta ?? null,
+          updatedAt: snapshot.updatedAt,
+        };
+        store.upsertAcpSession(record);
+        const compatLegacyKey = `${accountId}:${activeModel}:${legacySessionKey}`;
+        store.upsertAcpSession({
+          ...record,
+          stickyKey: compatLegacyKey,
+        });
+        persistence.currentMirroredLegacyKey = compatLegacyKey;
+      } else {
+        store.deleteAcpSession(stickyKey);
+        store.deleteAcpSession(legacyStickyKey);
+        if (
+          persistence.currentMirroredLegacyKey &&
+          persistence.currentMirroredLegacyKey !== legacyStickyKey
+        ) {
+          store.deleteAcpSession(persistence.currentMirroredLegacyKey);
+        }
+        persistence.currentMirroredLegacyKey = null;
       }
-      persistence.currentMirroredLegacyKey = null;
-    }
+    };
   }
 
   private leaseEntry(key: string, entry: PoolEntry): WorkerLease {

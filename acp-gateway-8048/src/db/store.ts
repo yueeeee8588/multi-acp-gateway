@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { normalizeModelAccessRule } from '../accounts/model-binding';
+import { mergeProtectedQuotaSnapshot } from '../accounts/quota-protection';
 import type { HistoryMessageSummary } from '../acp/history-matcher';
 import type {
   AccountQuotaSnapshot,
@@ -31,6 +32,7 @@ interface AccountRow {
   last_verified_at: number | null;
   quota_json: string | null;
   model_access_json: string | null;
+  engine_override: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -43,6 +45,14 @@ interface CooldownRow {
   until_ms: number;
   consecutive_failures: number;
   last_error: string;
+}
+
+export interface OperationCooldownRecord {
+  accountId: string;
+  kind: string;
+  untilMs: number;
+  reason: string;
+  updatedAt: number;
 }
 
 interface RequestLogRow {
@@ -100,6 +110,8 @@ interface AcpSessionRow {
   sticky_key: string;
   session_id: string;
   account_id: string;
+  home_dir?: string | null;
+  proxy_url?: string | null;
   model: string;
   system_hash: string;
   tools_hash: string;
@@ -117,6 +129,8 @@ export interface AcpSessionRecord {
   stickyKey: string;
   sessionId: string;
   accountId: string;
+  homeDir?: string;
+  proxy?: string | null;
   model: string;
   systemHash: string;
   toolsHash: string;
@@ -244,6 +258,8 @@ function rowToAcpSession(row: AcpSessionRow): AcpSessionRecord | null {
     stickyKey: row.sticky_key,
     sessionId: row.session_id,
     accountId: row.account_id,
+    homeDir: row.home_dir ?? undefined,
+    proxy: row.home_dir == null ? undefined : (row.proxy_url ?? null),
     model: row.model,
     systemHash: row.system_hash,
     toolsHash: row.tools_hash,
@@ -281,6 +297,14 @@ function parseAccountQuota(row: AccountRow): AccountQuotaSnapshot | null {
       || (snapshot.error !== undefined && typeof snapshot.error !== 'string')) {
       throw new Error('Invalid quota snapshot');
     }
+    if (
+      snapshot.subscriptionTier !== undefined &&
+      snapshot.subscriptionTier !== 'ULTRA' &&
+      snapshot.subscriptionTier !== 'PRO' &&
+      snapshot.subscriptionTier !== 'FREE'
+    ) {
+      delete (snapshot as unknown as Record<string, unknown>).subscriptionTier;
+    }
     for (const key of ['gemini_flagship', 'gemini_flash', 'third_party'] as const) {
       const pool = snapshot.pools[key];
       if (pool === null) continue;
@@ -309,6 +333,7 @@ function parseAccountQuota(row: AccountRow): AccountQuotaSnapshot | null {
 
 function rowToAccount(row: AccountRow): AccountRecord {
   return {
+    engineOverride: row.engine_override === 'acp' || row.engine_override === 'tui' ? row.engine_override : null,
     id: row.id,
     label: row.label,
     email: row.email,
@@ -347,7 +372,12 @@ function rowToCooldown(row: CooldownRow): CooldownRecord {
 function rowToRequestLog(row: RequestLogRow): RequestLog {
   let attempts: RequestAttempt[] = [];
   try {
-    attempts = JSON.parse(row.attempts_json) as RequestAttempt[];
+    const parsed = JSON.parse(row.attempts_json) as unknown;
+    attempts = Array.isArray(parsed)
+      ? parsed
+          .filter((item): item is RequestAttempt => Boolean(item) && typeof item === 'object')
+          .map((item) => ({ ...item }))
+      : [];
   } catch {
     attempts = [];
   }
@@ -431,6 +461,7 @@ export class GatewayStore {
         last_verified_at INTEGER,
         quota_json TEXT DEFAULT NULL,
         model_access_json TEXT DEFAULT NULL,
+        engine_override TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -447,6 +478,16 @@ export class GatewayStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_cooldowns_until ON cooldowns (until_ms);
+
+      CREATE TABLE IF NOT EXISTS operation_cooldowns (
+        account_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        until_ms INTEGER NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, kind)
+      );
+      CREATE INDEX IF NOT EXISTS idx_operation_cooldowns_until ON operation_cooldowns (until_ms);
 
       CREATE TABLE IF NOT EXISTS request_logs (
         id TEXT PRIMARY KEY,
@@ -488,6 +529,8 @@ export class GatewayStore {
         sticky_key TEXT PRIMARY KEY,
         session_id TEXT NOT NULL,
         account_id TEXT NOT NULL,
+        home_dir TEXT DEFAULT NULL,
+        proxy_url TEXT DEFAULT NULL,
         model TEXT NOT NULL,
         system_hash TEXT NOT NULL,
         tools_hash TEXT NOT NULL,
@@ -522,6 +565,14 @@ export class GatewayStore {
       }
     }
 
+    if (!columns.some((c) => c.name === 'engine_override')) {
+      try {
+        this.db.exec('ALTER TABLE accounts ADD COLUMN engine_override TEXT');
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.includes('duplicate column name: engine_override')) throw err;
+      }
+    }
+
     const requestLogColumns = this.db
       .query<{ name: string }, []>('PRAGMA table_info(request_logs)')
       .all();
@@ -535,6 +586,8 @@ export class GatewayStore {
     const acpSessionColumns = this.db
       .query<{ name: string }, []>('PRAGMA table_info(acp_sessions)')
       .all();
+    if (!acpSessionColumns.some((c) => c.name === 'home_dir')) this.db.exec('ALTER TABLE acp_sessions ADD COLUMN home_dir TEXT DEFAULT NULL');
+    if (!acpSessionColumns.some((c) => c.name === 'proxy_url')) this.db.exec('ALTER TABLE acp_sessions ADD COLUMN proxy_url TEXT DEFAULT NULL');
     if (!acpSessionColumns.some((c) => c.name === 'sensitive_filter_fingerprint')) {
       this.db.exec(
         `ALTER TABLE acp_sessions ADD COLUMN sensitive_filter_fingerprint TEXT NOT NULL DEFAULT '';`
@@ -585,56 +638,73 @@ export class GatewayStore {
     return row ? rowToAccount(row) : null;
   }
 
-  upsertAccount(account: AccountRecord): void {
-    const quotaJson = account.quota ? JSON.stringify(account.quota) : null;
-    const modelAccessJson = account.modelAccessRule === undefined
-      ? null
-      : JSON.stringify(normalizeModelAccessRule(account.modelAccessRule));
-    this.db
-      .query(
-        `INSERT INTO accounts (
-          id, label, email, source, home_dir, proxy_url, status, status_reason,
-          tier, exit_ip, exit_country, concurrency_limit, active_workers,
-          last_verified_at, quota_json, model_access_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          label = excluded.label,
-          email = excluded.email,
-          source = excluded.source,
-          home_dir = excluded.home_dir,
-          proxy_url = excluded.proxy_url,
-          status = excluded.status,
-          status_reason = excluded.status_reason,
-          tier = excluded.tier,
-          exit_ip = excluded.exit_ip,
-          exit_country = excluded.exit_country,
-          concurrency_limit = excluded.concurrency_limit,
-          active_workers = excluded.active_workers,
-          last_verified_at = excluded.last_verified_at,
-          quota_json = excluded.quota_json,
-          model_access_json = COALESCE(excluded.model_access_json, accounts.model_access_json),
-          updated_at = excluded.updated_at`
-      )
-      .run(
-        account.id,
-        account.label,
-        account.email,
-        account.source,
-        account.homeDir,
-        account.proxyUrl,
-        account.status,
-        account.statusReason,
-        account.tier,
-        account.exitIp,
-        account.exitCountry,
-        account.concurrencyLimit,
-        account.activeWorkers,
-        account.lastVerifiedAt,
-        quotaJson,
-        modelAccessJson,
-        account.createdAt,
-        account.updatedAt
-      );
+  upsertAccount(account: AccountRecord, opts?: { allowClearQuota?: boolean }): void {
+    // Lock the read/merge/write together to protect against concurrent connections.
+    this.db.transaction(() => {
+      const existingRow = this.db
+        .query<AccountRow, [string]>('SELECT * FROM accounts WHERE id = ?')
+        .get(account.id);
+      const existing = existingRow && account.quota ? parseAccountQuota(existingRow) : null;
+      const quota = account.quota && existing
+        ? mergeProtectedQuotaSnapshot(existing, account.quota)
+        : account.quota;
+      const quotaJson = quota ? JSON.stringify(quota)
+        : opts?.allowClearQuota === true ? null : existingRow?.quota_json ?? null;
+      // Undefined preserves the existing value; an explicit null clears it.
+      const engineOverride = account.engineOverride === undefined
+        ? existingRow?.engine_override ?? null
+        : account.engineOverride;
+      const modelAccessJson = account.modelAccessRule === undefined
+        ? null
+        : JSON.stringify(normalizeModelAccessRule(account.modelAccessRule));
+      this.db
+        .query(
+          `INSERT INTO accounts (
+            id, label, email, source, home_dir, proxy_url, status, status_reason,
+            tier, exit_ip, exit_country, concurrency_limit, active_workers,
+            last_verified_at, quota_json, model_access_json, engine_override, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            label = excluded.label,
+            email = excluded.email,
+            source = excluded.source,
+            home_dir = excluded.home_dir,
+            proxy_url = excluded.proxy_url,
+            status = excluded.status,
+            status_reason = excluded.status_reason,
+            tier = excluded.tier,
+            exit_ip = excluded.exit_ip,
+            exit_country = excluded.exit_country,
+            concurrency_limit = excluded.concurrency_limit,
+            active_workers = excluded.active_workers,
+            last_verified_at = excluded.last_verified_at,
+            quota_json = excluded.quota_json,
+            model_access_json = COALESCE(excluded.model_access_json, accounts.model_access_json),
+            engine_override = excluded.engine_override,
+            updated_at = excluded.updated_at`
+        )
+        .run(
+          account.id,
+          account.label,
+          account.email,
+          account.source,
+          account.homeDir,
+          account.proxyUrl,
+          account.status,
+          account.statusReason,
+          account.tier,
+          account.exitIp,
+          account.exitCountry,
+          account.concurrencyLimit,
+          account.activeWorkers,
+          account.lastVerifiedAt,
+          quotaJson,
+          modelAccessJson,
+          engineOverride,
+          account.createdAt,
+          account.updatedAt
+        );
+    }).immediate();
   }
 
   deleteAccount(id: string): boolean {
@@ -690,6 +760,45 @@ export class GatewayStore {
     return res.changes;
   }
 
+  // Operation backoff is independent of scheduler cooldowns.
+  getOperationCooldown(accountId: string, kind: string, nowMs = Date.now()): OperationCooldownRecord | null {
+    const record = this.db
+      .query<OperationCooldownRecord, [string, string]>(
+        'SELECT account_id AS accountId, kind, until_ms AS untilMs, reason, updated_at AS updatedAt FROM operation_cooldowns WHERE account_id = ? AND kind = ?'
+      )
+      .get(accountId, kind);
+    if (!record || record.untilMs > nowMs) return record;
+    this.db.query('DELETE FROM operation_cooldowns WHERE account_id = ? AND kind = ? AND until_ms <= ?')
+      .run(accountId, kind, nowMs);
+    return null;
+  }
+
+  setOperationCooldown(accountId: string, kind: string, untilMs: number, reason = '', nowMs = Date.now()): void {
+    this.db.query(`
+      INSERT INTO operation_cooldowns (account_id, kind, until_ms, reason, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(account_id, kind) DO UPDATE SET
+        until_ms = excluded.until_ms, reason = excluded.reason, updated_at = excluded.updated_at
+    `).run(accountId, kind, untilMs, reason, nowMs);
+  }
+
+  deleteOperationCooldown(accountId: string, kind: string): boolean {
+    return this.db.query('DELETE FROM operation_cooldowns WHERE account_id = ? AND kind = ?')
+      .run(accountId, kind).changes > 0;
+  }
+
+  listOperationCooldowns(kind?: string, nowMs = Date.now()): OperationCooldownRecord[] {
+    const select = 'SELECT account_id AS accountId, kind, until_ms AS untilMs, reason, updated_at AS updatedAt FROM operation_cooldowns WHERE until_ms > ?';
+    return kind === undefined
+      ? this.db.query<OperationCooldownRecord, [number]>(select + ' ORDER BY until_ms ASC').all(nowMs)
+      : this.db.query<OperationCooldownRecord, [number, string]>(select + ' AND kind = ? ORDER BY until_ms ASC')
+        .all(nowMs, kind);
+  }
+
+  pruneExpiredOperationCooldowns(nowMs = Date.now()): number {
+    return this.db.query('DELETE FROM operation_cooldowns WHERE until_ms <= ?').run(nowMs).changes;
+  }
+
   // --------------------------------------------------------------------------
   // Request Logs CRUD
   // --------------------------------------------------------------------------
@@ -731,6 +840,26 @@ export class GatewayStore {
       );
   }
 
+  getRequestLogById(id: string): RequestLog | null {
+    const row = this.db
+      .query<RequestLogRow, [string]>('SELECT * FROM request_logs WHERE id = ?')
+      .get(id);
+    return row ? rowToRequestLog(row) : null;
+  }
+
+  reconcileOrphanRunningRequests(nowMs = Date.now()): number {
+    const res = this.db
+      .query(
+        `UPDATE request_logs
+         SET state = 'failed',
+             http_status = COALESCE(http_status, 503),
+             duration_ms = COALESCE(duration_ms, MAX(0, ? - started_at))
+         WHERE state = 'running'`
+      )
+      .run(nowMs);
+    return res.changes;
+  }
+
   getRecentRequestLogs(limit = 100): RequestLog[] {
     const safeLimit =
       typeof limit === 'number' && Number.isFinite(limit) && limit >= 1
@@ -749,9 +878,10 @@ export class GatewayStore {
     const res = this.db
       .query(
         `DELETE FROM request_logs
-         WHERE id NOT IN (
-           SELECT id FROM request_logs ORDER BY started_at DESC LIMIT ?
-         )`
+         WHERE state != 'running'
+           AND id NOT IN (
+             SELECT id FROM request_logs WHERE state != 'running' ORDER BY started_at DESC LIMIT ?
+           )`
       )
       .run(maxRetained);
     return res.changes;
@@ -916,13 +1046,15 @@ export class GatewayStore {
     this.db
       .query(
         `INSERT INTO acp_sessions (
-          sticky_key, session_id, account_id, model, system_hash, tools_hash,
+          sticky_key, session_id, account_id, home_dir, proxy_url, model, system_hash, tools_hash,
           sensitive_filter_fingerprint, committed_hashes_json, committed_normalized_json,
           committed_summaries_json, mid_turn, committed_count, mid_turn_meta_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(sticky_key) DO UPDATE SET
           session_id = excluded.session_id,
           account_id = excluded.account_id,
+          home_dir = excluded.home_dir,
+          proxy_url = excluded.proxy_url,
           model = excluded.model,
           system_hash = excluded.system_hash,
           tools_hash = excluded.tools_hash,
@@ -939,6 +1071,8 @@ export class GatewayStore {
         record.stickyKey,
         record.sessionId,
         record.accountId,
+        record.homeDir ?? null,
+        record.proxy ?? null,
         record.model,
         record.systemHash,
         record.toolsHash,

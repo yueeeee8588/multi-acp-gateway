@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
+import { isToolImageData } from '../acp/tool-result-content';
 import { stripVolatileSystem, type VolatileSystemOptions } from '../acp/volatile-system';
 import type {
   GeminiContent,
   GeminiGenerateRequest,
+  GeminiFunctionResponsePart,
   GeminiGenerateResponse,
   GeminiPart,
 } from '../types';
@@ -27,6 +29,12 @@ export function countInlineImages(req: GeminiGenerateRequest): number {
     for (const part of parts) {
       if (part && typeof part === 'object' && part.inlineData && typeof part.inlineData === 'object') {
         count += 1;
+      }
+      const resultParts = part?.functionResponse?.parts;
+      if (Array.isArray(resultParts)) {
+        for (const resultPart of resultParts) {
+          if (resultPart && typeof resultPart === 'object' && 'inlineData' in resultPart) count += 1;
+        }
       }
     }
   };
@@ -107,6 +115,25 @@ export function getGoogleRpcStatus(statusCode: number): string {
   }
 }
 
+function validateToolResultParts(parts: GeminiPart[], path: string): void {
+  for (const [index, part] of parts.entries()) {
+    const response = part?.functionResponse;
+    if (response?.parts === undefined) continue;
+    const location = path + "[" + index + "].functionResponse.parts";
+    if (!Array.isArray(response.parts)) throw new GeminiProtocolError(400, location + " must be an array");
+    response.parts = response.parts.map((value: unknown, i): GeminiFunctionResponsePart => {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const { text, inlineData } = value as Record<string, unknown>;
+        if (typeof text === "string" && inlineData === undefined) return { text };
+        if (text === undefined && isToolImageData(inlineData)) {
+          return { inlineData: { mimeType: inlineData.mimeType, data: inlineData.data } };
+        }
+      }
+      throw new GeminiProtocolError(400, location + "[" + i + "] must contain text or base64 inlineData");
+    });
+  }
+}
+
 export function validateAndParseGeminiRequest(
   raw: unknown,
   maxImagesPerRequest = 200
@@ -130,6 +157,7 @@ export function validateAndParseGeminiRequest(
     if (!item || typeof item !== 'object' || !Array.isArray(item.parts)) {
       throw new GeminiProtocolError(400, `contents[${i}].parts must be an array`);
     }
+    validateToolResultParts(item.parts, `contents[${i}].parts`);
   }
 
   if (req.systemInstruction !== undefined) {
@@ -140,6 +168,7 @@ export function validateAndParseGeminiRequest(
     ) {
       throw new GeminiProtocolError(400, 'systemInstruction.parts must be an array');
     }
+    validateToolResultParts(req.systemInstruction.parts, 'systemInstruction.parts');
   }
 
   if (req.tools !== undefined) {
@@ -240,7 +269,15 @@ export function estimateTokens(req: GeminiGenerateRequest): number {
       if (!part || typeof part !== 'object') continue;
       if (typeof part.text === 'string') chars += part.text.length;
       if (part.functionCall) chars += JSON.stringify(part.functionCall).length;
-      if (part.functionResponse) chars += JSON.stringify(part.functionResponse).length;
+      if (part.functionResponse) {
+        const { parts: resultParts, ...response } = part.functionResponse;
+        chars += JSON.stringify(response).length;
+        if (Array.isArray(resultParts)) for (const resultPart of resultParts) {
+          if (!resultPart || typeof resultPart !== "object") continue;
+          if ("text" in resultPart && typeof resultPart.text === "string") chars += resultPart.text.length;
+          else if ("inlineData" in resultPart) imageTokens += 258;
+        }
+      }
       if (part.inlineData) imageTokens += 258;
     }
   };

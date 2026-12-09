@@ -1,3 +1,4 @@
+import type { EngineKind, ModelEngineRule } from '../engine/types';
 import { store } from '../db/store';
 import type {
   GatewayConfig,
@@ -241,7 +242,73 @@ function normalizeSensitiveWords(
   return out;
 }
 
+export const ENGINE_CONFIG_LIMITS = {
+  tuiSparesMax: { min: 0, max: 4 },
+  tuiTurnTimeoutMs: { min: 30_000, max: 3_600_000 },
+  tuiParkTimeoutMs: { min: 30_000, max: 3_600_000 },
+  tuiSpareIdleMs: { min: 60_000, max: 86_400_000 },
+} as const;
+
+export function normalizeModelEngineRules(value: unknown): ModelEngineRule[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new TypeError('modelEngineRules must be an array');
+  return value.map((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new TypeError(`modelEngineRules[${index}] must be an object`);
+    }
+    const rule = item as Record<string, unknown>;
+    if (typeof rule.pattern !== 'string' || !rule.pattern.trim()) {
+      throw new TypeError(`modelEngineRules[${index}].pattern must be a non-empty string`);
+    }
+    if (rule.engine !== 'acp' && rule.engine !== 'tui') {
+      throw new TypeError(`modelEngineRules[${index}].engine must be acp or tui`);
+    }
+    return { pattern: rule.pattern.trim(), engine: rule.engine };
+  });
+}
+
+export function validateEngineConfigPatch(patch: Record<string, unknown>): void {
+  if (patch.defaultEngine !== undefined && patch.defaultEngine !== 'acp' && patch.defaultEngine !== 'tui') {
+    throw new TypeError('defaultEngine must be acp or tui');
+  }
+  if (patch.modelEngineRules !== undefined) normalizeModelEngineRules(patch.modelEngineRules);
+  for (const field of ['tuiFallbackFromAcp', 'tuiCarryConversations', 'tuiAllowAttachmentRead', 'tuiExcludeDefaultComponents'] as const) {
+    if (patch[field] !== undefined && typeof patch[field] !== 'boolean') {
+      throw new TypeError(`${field} must be a boolean`);
+    }
+  }
+  for (const [field, { min, max }] of Object.entries(ENGINE_CONFIG_LIMITS)) {
+    const value = patch[field];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max)) {
+      throw new TypeError(`${field} must be an integer between ${min} and ${max}`);
+    }
+  }
+}
+
+function normalizeEngine(value: unknown, fallback: EngineKind): EngineKind {
+  return value === 'acp' || value === 'tui' ? value : fallback;
+}
+
+function readEngineRules(value: unknown): ModelEngineRule[] {
+  try { return normalizeModelEngineRules(value); } catch { return []; }
+}
+
+function readEngineInt(value: unknown, field: keyof typeof ENGINE_CONFIG_LIMITS, fallback: number): number {
+  const { min, max } = ENGINE_CONFIG_LIMITS[field];
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
 export const DEFAULT_CONFIG: GatewayConfig = {
+  defaultEngine: 'acp',
+  modelEngineRules: [],
+  tuiFallbackFromAcp: false,
+  tuiSparesMax: 2,
+  tuiTurnTimeoutMs: 900_000,
+  tuiParkTimeoutMs: 3_600_000,
+  tuiSpareIdleMs: 3_600_000,
+  tuiCarryConversations: true,
+  tuiAllowAttachmentRead: true,
+  tuiExcludeDefaultComponents: false,
   port: 8048,
   host: '127.0.0.1',
   agyPath: '',
@@ -320,6 +387,7 @@ export function getConfig(): GatewayConfig {
   if (cachedConfig) {
     return {
       ...cachedConfig,
+      modelEngineRules: cachedConfig.modelEngineRules.map((rule) => ({ ...rule })),
       cooldownStepsMinutes: [...cachedConfig.cooldownStepsMinutes],
       sensitiveWords: cachedConfig.sensitiveWords.map((rule) => ({ ...rule })),
       modelAccountBindings: (cachedConfig.modelAccountBindings ?? []).map((b) => ({
@@ -339,6 +407,16 @@ export function getConfig(): GatewayConfig {
     : {
         ...DEFAULT_CONFIG,
         ...saved,
+        defaultEngine: normalizeEngine(saved.defaultEngine, DEFAULT_CONFIG.defaultEngine),
+        modelEngineRules: readEngineRules(saved.modelEngineRules),
+        tuiFallbackFromAcp: normalizeBoolean(saved.tuiFallbackFromAcp, DEFAULT_CONFIG.tuiFallbackFromAcp),
+        tuiSparesMax: readEngineInt(saved.tuiSparesMax, 'tuiSparesMax', DEFAULT_CONFIG.tuiSparesMax),
+        tuiTurnTimeoutMs: readEngineInt(saved.tuiTurnTimeoutMs, 'tuiTurnTimeoutMs', DEFAULT_CONFIG.tuiTurnTimeoutMs),
+        tuiParkTimeoutMs: readEngineInt(saved.tuiParkTimeoutMs, 'tuiParkTimeoutMs', DEFAULT_CONFIG.tuiParkTimeoutMs),
+        tuiSpareIdleMs: readEngineInt(saved.tuiSpareIdleMs, 'tuiSpareIdleMs', DEFAULT_CONFIG.tuiSpareIdleMs),
+        tuiCarryConversations: normalizeBoolean(saved.tuiCarryConversations, DEFAULT_CONFIG.tuiCarryConversations),
+        tuiAllowAttachmentRead: normalizeBoolean(saved.tuiAllowAttachmentRead, DEFAULT_CONFIG.tuiAllowAttachmentRead),
+        tuiExcludeDefaultComponents: normalizeBoolean(saved.tuiExcludeDefaultComponents, DEFAULT_CONFIG.tuiExcludeDefaultComponents),
         port: DEFAULT_CONFIG.port,
         host: normalizeString(saved.host, DEFAULT_CONFIG.host),
         agyPath: normalizeString(saved.agyPath, DEFAULT_CONFIG.agyPath),
@@ -472,6 +550,7 @@ export function getConfig(): GatewayConfig {
   cachedConfig = resolved;
   return {
     ...resolved,
+    modelEngineRules: resolved.modelEngineRules.map((rule) => ({ ...rule })),
     cooldownStepsMinutes: [...resolved.cooldownStepsMinutes],
     sensitiveWords: resolved.sensitiveWords.map((rule) => ({ ...rule })),
     modelAccountBindings: (resolved.modelAccountBindings ?? []).map((b) => ({
@@ -482,6 +561,7 @@ export function getConfig(): GatewayConfig {
 }
 
 export function updateConfig(patch: Partial<GatewayConfig>): GatewayConfig {
+  validateEngineConfigPatch(patch as Record<string, unknown>);
   const current = getConfig();
   const nextCacheSettlingDelayMs =
     'cacheSettlingDelayMs' in patch && patch.cacheSettlingDelayMs !== undefined
@@ -498,6 +578,16 @@ export function updateConfig(patch: Partial<GatewayConfig>): GatewayConfig {
   const next: GatewayConfig = {
     ...current,
     ...patch,
+    defaultEngine: patch.defaultEngine ?? current.defaultEngine,
+    modelEngineRules: patch.modelEngineRules === undefined ? current.modelEngineRules.map((rule) => ({ ...rule })) : normalizeModelEngineRules(patch.modelEngineRules),
+    tuiFallbackFromAcp: patch.tuiFallbackFromAcp ?? current.tuiFallbackFromAcp,
+    tuiSparesMax: patch.tuiSparesMax ?? current.tuiSparesMax,
+    tuiTurnTimeoutMs: patch.tuiTurnTimeoutMs ?? current.tuiTurnTimeoutMs,
+    tuiParkTimeoutMs: patch.tuiParkTimeoutMs ?? current.tuiParkTimeoutMs,
+    tuiSpareIdleMs: patch.tuiSpareIdleMs ?? current.tuiSpareIdleMs,
+    tuiCarryConversations: patch.tuiCarryConversations ?? current.tuiCarryConversations,
+    tuiAllowAttachmentRead: patch.tuiAllowAttachmentRead ?? current.tuiAllowAttachmentRead,
+    tuiExcludeDefaultComponents: patch.tuiExcludeDefaultComponents ?? current.tuiExcludeDefaultComponents,
     port: DEFAULT_CONFIG.port,
     host:
       'host' in patch && patch.host !== undefined
@@ -649,6 +739,7 @@ export function updateConfig(patch: Partial<GatewayConfig>): GatewayConfig {
   cachedConfig = next;
   return {
     ...next,
+    modelEngineRules: next.modelEngineRules.map((rule) => ({ ...rule })),
     cooldownStepsMinutes: [...next.cooldownStepsMinutes],
     sensitiveWords: next.sensitiveWords.map((rule) => ({ ...rule })),
   };
@@ -692,6 +783,7 @@ export function getPublicConfig(): GatewayConfig {
   const cfg = getConfig();
   return {
     ...cfg,
+    modelEngineRules: cfg.modelEngineRules.map((rule) => ({ ...rule })),
     apiKey: maskApiKey(cfg.apiKey),
     defaultProxy: maskProxyUrl(cfg.defaultProxy),
   };

@@ -1,7 +1,17 @@
+import { DualEnginePool } from './engine/dual-pool';
+import { resolveTuiMinimalMode } from './tui/isolation';
+import { TuiWorkerPool } from './tui/pool';
+import { getDataRoot } from './acp/env';
+import type { EngineKind } from './engine/types';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
-import { AccountManager } from './accounts/manager';
+import {
+  AccountManager,
+  OAuthIdentityVerificationError,
+  OAuthRefreshError,
+  RESTRICTION_COOLDOWN_REASONS,
+} from './accounts/manager';
 import { normalizeModelAccessRule, normalizeModelAccountBindings } from './accounts/model-binding';
 import {
   authorizeChromeProfiles,
@@ -21,13 +31,14 @@ import {
 import { aggregateExits } from './accounts/exit-probe';
 import { LoopbackMcpServer } from './acp/loopback-mcp';
 import { AcpWorkerPool } from './acp/pool';
-import { WorkerError } from './acp/worker';
+import { isEmptyOrThoughtOnlyError } from './engine/errors';
 import {
   getConfig,
   getPublicConfig,
   resolveEffectiveProxy,
   updateConfig,
   validateRiskControlPatch,
+  validateEngineConfigPatch,
   validateSensitiveFilterPatch,
 } from './config/settings';
 import { store } from './db/store';
@@ -122,13 +133,19 @@ function adaptScheduler(
   return {
     async selectAccount({ family, sessionHash, excludeAccountIds, signal }) {
       try {
-        const { account, release, onWorkerAcquired } = await scheduler.acquireAccountLease(
+        const { account, release, onWorkerAcquired, pacingPlannedMs, pacingActualMs } = await scheduler.acquireAccountLease(
           family,
           sessionHash,
           new Set(excludeAccountIds),
           signal,
         );
-        return { account, release, onWorkerAcquired };
+        return {
+          account,
+          release,
+          onWorkerAcquired,
+          ...(pacingPlannedMs !== undefined ? { pacingPlannedMs } : {}),
+          ...(pacingActualMs !== undefined ? { pacingActualMs } : {}),
+        };
       } catch (err) {
         const fallback = signal && thoughtFallbacks.get(signal);
         // Let the protocol handler request its one same-account retry after an empty turn.
@@ -143,13 +160,19 @@ function adaptScheduler(
       const fallback = signal && thoughtFallbacks.get(signal);
       if (fallback) fallback.attempted = true;
       try {
-        const { account, release, onWorkerAcquired } = await scheduler.acquireFallbackAccountLease(
+        const { account, release, onWorkerAcquired, pacingPlannedMs, pacingActualMs } = await scheduler.acquireFallbackAccountLease(
           accountId,
           family,
           sessionHash,
           signal,
         );
-        return { account, release, onWorkerAcquired };
+        return {
+          account,
+          release,
+          onWorkerAcquired,
+          ...(pacingPlannedMs !== undefined ? { pacingPlannedMs } : {}),
+          ...(pacingActualMs !== undefined ? { pacingActualMs } : {}),
+        };
       } catch (err) {
         return mapSchedulerError(err);
       }
@@ -160,11 +183,27 @@ function adaptScheduler(
     abandonSession(sessionHash, family) {
       scheduler.abandonSession(sessionHash, family);
     },
-    reportFailure({ accountId, family, status, reasonCode, errorMessage, retryAfterMs }) {
+    reportFailure({
+      accountId,
+      family,
+      status,
+      reasonCode,
+      errorMessage,
+      rawError,
+      accountImpact,
+      isLocalRateLimit,
+      errorSource,
+      errorStage,
+      retryAfterMs,
+    }) {
       const retryAt = scheduler.recordFailure(accountId, family, {
         upstreamStatus: status,
         reasonCode,
-        rawError: errorMessage,
+        rawError: rawError ?? errorMessage,
+        accountImpact,
+        isLocalRateLimit,
+        errorSource,
+        errorStage,
         retryAfterMs,
       });
       if (retryAt !== undefined) {
@@ -187,13 +226,16 @@ export function adaptWorkerPool(
         ? await pool.acquireWorker(account, model, request, sessionHash, { stateless: true })
         : pool.acquireWorker(account, model, request, sessionHash);
       onAcquire?.(account.id);
+      const engine = (worker as { engine?: EngineKind }).engine;
       const handle: WorkerHandle = {
         id: `${account.id}:${sessionHash}`,
         accountId: account.id,
+        ...(engine ? { engine } : {}),
         async generate(params) {
           const result = await worker.executePrompt(
             params.request,
             {
+              onToolCall: (params as typeof params & { onToolCall?: () => void }).onToolCall,
               onPart: params.onChunk
                 ? (part) => {
                     params.onChunk?.({
@@ -204,7 +246,7 @@ export function adaptWorkerPool(
             },
             params.signal,
           ).catch((err: unknown) => {
-            if (params.signal && err instanceof WorkerError && err.rawError === 'EMPTY_OR_THOUGHT_ONLY_RESPONSE') {
+            if (params.signal && isEmptyOrThoughtOnlyError(err)) {
               onThoughtOnly?.(params.signal, account.id);
             }
             throw err;
@@ -269,6 +311,24 @@ function percentile(sorted: number[], p: number): number {
   return sorted[idx];
 }
 
+export interface RequestServerLike {
+  requestIP?: (req: Request) => { address?: string } | null | undefined;
+}
+
+const DIRECT_LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const FORBIDDEN_DIRECT_LOOPBACK_HEADERS = [
+  'x-forwarded-for',
+  'forwarded',
+  'x-real-ip',
+  'via',
+  'origin',
+  'referer',
+  'cookie',
+  'sec-fetch-site',
+  'sec-fetch-mode',
+  'sec-fetch-dest',
+] as const;
+
 function isLoopbackRequest(req: Request, url: URL): boolean {
   const allowed = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
   const urlHost = url.hostname.toLowerCase();
@@ -284,12 +344,29 @@ function isLoopbackRequest(req: Request, url: URL): boolean {
   return true;
 }
 
+function isDirectLoopbackRequest(req: Request, url: URL, server?: RequestServerLike): boolean {
+  if (!isLoopbackRequest(req, url)) return false;
+  const peerAddress = server?.requestIP?.(req)?.address;
+  if (peerAddress !== undefined) {
+    if (!DIRECT_LOOPBACK_IPS.has(peerAddress.trim().toLowerCase())) {
+      return false;
+    }
+  }
+  for (const header of FORBIDDEN_DIRECT_LOOPBACK_HEADERS) {
+    if (req.headers.has(header)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function createApp(options: AppOptions = {}) {
   const config = getConfig();
   const inFlightControllers = options.geminiDeps?.inFlightControllers ?? new Map<string, AbortController>();
   const accountManager = options.accountManager ?? new AccountManager();
   const mcpServer = options.geminiDeps?.workerPool ? null : new LoopbackMcpServer();
   let accountScheduler: AccountScheduler | null = null;
+  let dualPool: DualEnginePool | null = null;
   const acpPool = options.geminiDeps?.workerPool
     ? null
     : new AcpWorkerPool({
@@ -302,13 +379,18 @@ export function createApp(options: AppOptions = {}) {
   accountScheduler = options.geminiDeps?.scheduler
     ? null
     : new AccountScheduler({
-        getActiveCount: acpPool ? (id) => acpPool.getActiveCount(id) : undefined,
+        getActiveCount: acpPool ? (id) => dualPool?.getActiveCount(id) ?? 0 : undefined,
       });
   const thoughtFallbacks = new WeakMap<AbortSignal, ThoughtFallbackState>();
+  function recordThoughtFallback(signal: AbortSignal, accountId: string): void {
+    if (!thoughtFallbacks.get(signal)?.attempted) {
+      thoughtFallbacks.set(signal, { accountId, attempted: false });
+    }
+  }
   const scheduler = options.geminiDeps?.scheduler ?? adaptScheduler(accountScheduler!, thoughtFallbacks);
-  eventBus.setActiveCountProvider(acpPool ? (id) => acpPool.getActiveCount(id) : undefined);
+  eventBus.setActiveCountProvider(acpPool ? (id) => dualPool?.getActiveCount(id) ?? 0 : undefined);
   const enrichAccount = (account: AccountRecord): AccountRecord =>
-    acpPool ? { ...account, activeWorkers: acpPool.getActiveCount(account.id) } : account;
+    dualPool ? { ...account, activeWorkers: dualPool.getActiveCount(account.id) } : account;
   const enrichAccounts = (accounts: AccountRecord[]): AccountRecord[] =>
     acpPool ? accounts.map(enrichAccount) : accounts;
   const emitAccountsIfSubscribed = () => {
@@ -316,21 +398,36 @@ export function createApp(options: AppOptions = {}) {
       eventBus.emit('accounts', accountManager.listAccounts());
     }
   };
-  const workerPool =
-    options.geminiDeps?.workerPool ??
-    adaptWorkerPool(
-      acpPool!,
+  let tuiPool: TuiWorkerPool | undefined;
+  if (acpPool) {
+    const adapter = adaptWorkerPool(
+      acpPool,
       () => emitAccountsIfSubscribed(),
       () => emitAccountsIfSubscribed(),
-      (signal, accountId) => {
-        if (!thoughtFallbacks.get(signal)?.attempted) {
-          thoughtFallbacks.set(signal, { accountId, attempted: false });
-        }
-      },
+      recordThoughtFallback,
     );
+    tuiPool = new TuiWorkerPool({
+      getConfig,
+      dataRoot: getDataRoot(),
+      mcpServer,
+      tryAcquireWorkerSpawn: (accountId) =>
+        (accountScheduler ?? globalAccountScheduler).tryConsumeWorkerSpawn(accountId),
+    });
+    dualPool = new DualEnginePool({
+      ...adapter,
+      getActiveCount: (id) => acpPool.getActiveCount(id),
+      shutdownAll: () => acpPool.shutdownAll(),
+    }, getConfig, tuiPool, { onThoughtOnly: recordThoughtFallback });
+  }
+  const workerPool = options.geminiDeps?.workerPool ?? dualPool!;
 
+  let tuiOrphansSwept = false;
   const prewarm = async (): Promise<void> => {
     if (!acpPool) return;
+    if (!tuiOrphansSwept) {
+      tuiPool?.sweepOrphansForAccounts(options.accountManager?.listAccounts() ?? store.listAccounts());
+      tuiOrphansSwept = true;
+    }
     const readyAccounts = store
       .listAccounts()
       .filter((a) => a.status === 'ready' && isFullProAccount(a));
@@ -349,9 +446,9 @@ export function createApp(options: AppOptions = {}) {
     if (drainPromise) return drainPromise;
     drainPromise = Promise.resolve().then(async () => {
       let abortedInFlight = 0;
-      const controllers = Array.from(inFlightControllers.values());
+      const entries = Array.from(inFlightControllers.entries());
       inFlightControllers.clear();
-      for (const controller of controllers) {
+      for (const [, controller] of entries) {
         if (!controller.signal.aborted) {
           abortedInFlight += 1;
           try {
@@ -361,8 +458,11 @@ export function createApp(options: AppOptions = {}) {
           }
         }
       }
+      for (const [requestId] of entries) {
+        eventBus.ensureRequestFinished(requestId, { state: 'failed', httpStatus: 503 });
+      }
       const cancelledPending = mcpServer ? mcpServer.stop(reason) : 0;
-      await acpPool?.shutdownAll();
+      await dualPool?.shutdownAll();
       return { drained: true, cancelledPending, abortedInFlight };
     });
     return drainPromise;
@@ -386,9 +486,9 @@ export function createApp(options: AppOptions = {}) {
   });
   const webDistDir = resolve(options.webDistDir ?? join(process.cwd(), 'web', 'dist'));
 
-  async function fetch(req: Request): Promise<Response> {
+  async function fetch(req: Request, server?: RequestServerLike): Promise<Response> {
     try {
-      return await routeRequest(req);
+      return await routeRequest(req, server);
     } catch (err) {
       console.error('[agy-gemini-8048] unhandled error in fetch:', err);
       return Response.json(
@@ -401,7 +501,7 @@ export function createApp(options: AppOptions = {}) {
     }
   }
 
-  async function routeRequest(req: Request): Promise<Response> {
+  async function routeRequest(req: Request, server?: RequestServerLike): Promise<Response> {
     const url = new URL(req.url);
 
     if (drainPromise && (url.pathname.startsWith('/v1/') || url.pathname.startsWith('/v1beta/'))) {
@@ -486,6 +586,11 @@ export function createApp(options: AppOptions = {}) {
           inFlightRequests: inFlightControllers.size,
           subscribers: eventBus.subscriberCount,
           timestamp: now,
+          engines: {
+            defaultEngine: getConfig().defaultEngine,
+            activeByEngine: dualPool?.getActiveByEngine() ?? { acp: 0, tui: 0 },
+            tuiReady: dualPool?.isTuiReady() ?? false,
+          },
         });
       }
 
@@ -519,6 +624,10 @@ export function createApp(options: AppOptions = {}) {
         const parsed = await parseJsonObject(req);
         if (!parsed.ok) return parsed.response;
         const body = parsed.data;
+
+        if (body.engineOverride !== undefined && body.engineOverride !== null && body.engineOverride !== 'acp' && body.engineOverride !== 'tui') {
+          return Response.json({ error: 'engineOverride must be acp, tui or null' }, { status: 400 });
+        }
 
         for (const field of ['id', 'label', 'email', 'source', 'homeDir', 'proxyUrl'] as const) {
           if (field in body && body[field] !== undefined && typeof body[field] !== 'string') {
@@ -562,6 +671,7 @@ export function createApp(options: AppOptions = {}) {
 
         const account = accountManager.createAccount({
           id: body.id as string | undefined,
+          engineOverride: body.engineOverride as EngineKind | null | undefined,
           label,
           email: body.email as string | undefined,
           source: body.source as string | undefined,
@@ -598,10 +708,130 @@ export function createApp(options: AppOptions = {}) {
         return Response.json(result);
       }
 
+      // POST /api/accounts/sync-oauth-token
+      if (req.method === 'POST' && url.pathname === '/api/accounts/sync-oauth-token') {
+        if (!isDirectLoopbackRequest(req, url, server)) {
+          return Response.json(
+            { error: 'Forbidden: direct loopback host required' },
+            { status: 403 },
+          );
+        }
+        const parsed = await parseJsonObject(req);
+        if (!parsed.ok) return parsed.response;
+        const body = parsed.data;
+
+        if (typeof body.refreshToken !== 'string' || !body.refreshToken.trim()) {
+          return Response.json({ error: 'refreshToken must be a non-empty string' }, { status: 400 });
+        }
+        for (const field of ['accessToken', 'idToken', 'email', 'proxyUrl'] as const) {
+          if (field in body && body[field] !== undefined && typeof body[field] !== 'string') {
+            return Response.json({ error: `${field} must be a string` }, { status: 400 });
+          }
+        }
+        if ('expiresIn' in body && body.expiresIn !== undefined) {
+          if (
+            typeof body.expiresIn !== 'number' ||
+            !Number.isFinite(body.expiresIn) ||
+            body.expiresIn < 0
+          ) {
+            return Response.json(
+              { error: 'expiresIn must be a non-negative finite number' },
+              { status: 400 },
+            );
+          }
+        }
+
+        try {
+          const result = await accountManager.syncDesktopOAuthToken({
+            refreshToken: body.refreshToken,
+            accessToken: body.accessToken as string | undefined,
+            expiresIn: body.expiresIn as number | undefined,
+            idToken: body.idToken as string | undefined,
+            email: body.email as string | undefined,
+            proxyUrl: body.proxyUrl as string | undefined,
+          });
+          return Response.json(result);
+        } catch (err) {
+          if (err instanceof OAuthRefreshError) {
+            if (err.kind === 'permanent') {
+              return Response.json(
+                { error: 'Refresh token expired or revoked', code: 'REFRESH_TOKEN_EXPIRED' },
+                { status: 400 },
+              );
+            }
+            if (err.kind === 'transient') {
+              return Response.json(
+                { error: 'Upstream OAuth service unavailable', code: 'OAUTH_UPSTREAM_UNAVAILABLE' },
+                { status: 502 },
+              );
+            }
+            return Response.json(
+              { error: 'Upstream OAuth request rejected', code: 'OAUTH_UPSTREAM_REJECTED' },
+              { status: 502 },
+            );
+          }
+          if (err instanceof OAuthIdentityVerificationError) {
+            return Response.json(
+              { error: 'Unable to verify Google account identity', code: 'OAUTH_IDENTITY_UNVERIFIED' },
+              { status: 502 },
+            );
+          }
+          return Response.json(
+            { error: 'Failed to sync OAuth token', code: 'OAUTH_SYNC_FAILED' },
+            { status: 500 },
+          );
+        }
+      }
+
       // POST /api/accounts/detect-tiers
       if (req.method === 'POST' && url.pathname === '/api/accounts/detect-tiers') {
         const result = await accountManager.detectAllAccountTiers();
         eventBus.emit('accounts', accountManager.listAccounts());
+        return Response.json(result);
+      }
+
+      // POST /api/accounts/check-oauth
+      if (req.method === 'POST' && url.pathname === '/api/accounts/check-oauth') {
+        const rawText = await req.text().catch(() => '');
+        let body: Record<string, unknown> = {};
+        if (rawText.trim()) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            return Response.json({ error: 'Invalid JSON request body' }, { status: 400 });
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return Response.json({ error: 'Request body must be a JSON object' }, { status: 400 });
+          }
+          body = parsed as Record<string, unknown>;
+        }
+
+        if (
+          'includeDisabled' in body &&
+          body.includeDisabled !== undefined &&
+          typeof body.includeDisabled !== 'boolean'
+        ) {
+          return Response.json({ error: 'includeDisabled must be a boolean' }, { status: 400 });
+        }
+        if ('concurrency' in body && body.concurrency !== undefined) {
+          if (
+            typeof body.concurrency !== 'number' ||
+            !Number.isInteger(body.concurrency) ||
+            body.concurrency < 1 ||
+            body.concurrency > 8
+          ) {
+            return Response.json(
+              { error: 'concurrency must be an integer between 1 and 8' },
+              { status: 400 },
+            );
+          }
+        }
+
+        const result = await accountManager.checkAllOAuthTokens({
+          includeDisabled: body.includeDisabled === true,
+          concurrency: typeof body.concurrency === 'number' ? body.concurrency : undefined,
+        });
         return Response.json(result);
       }
 
@@ -649,6 +879,10 @@ export function createApp(options: AppOptions = {}) {
           const parsed = await parseJsonObject(req);
           if (!parsed.ok) return parsed.response;
           const patch = parsed.data;
+
+          if (patch.engineOverride !== undefined && patch.engineOverride !== null && patch.engineOverride !== 'acp' && patch.engineOverride !== 'tui') {
+            return Response.json({ error: 'engineOverride must be acp, tui or null' }, { status: 400 });
+          }
 
           for (const field of [
             'label',
@@ -722,6 +956,7 @@ export function createApp(options: AppOptions = {}) {
             status: nextStatus,
             statusReason: nextStatusReason,
             modelAccessRule,
+            engineOverride: patch.engineOverride !== undefined ? patch.engineOverride as EngineKind | null : existing.engineOverride,
             tier: patch.tier !== undefined ? (patch.tier as AccountTier) : existing.tier,
             concurrencyLimit:
               patch.concurrencyLimit !== undefined
@@ -737,8 +972,33 @@ export function createApp(options: AppOptions = {}) {
           if (becameReady || credentialsChanged || proxyChanged) {
             if (accountScheduler) {
               accountScheduler.clearCooldown(accountId, '*', 'global');
+              if (becameReady) {
+                for (const cd of store.listCooldowns(Date.now())) {
+                  if (cd.accountId === accountId && RESTRICTION_COOLDOWN_REASONS.has(cd.reason)) {
+                    if (cd.scopeType === 'global') {
+                      accountScheduler.clearCooldown(cd.accountId, '*', 'global');
+                    } else if (cd.scopeType === 'family') {
+                      const cleared = accountScheduler.clearCooldown(cd.accountId, cd.family, 'family');
+                      if (!cleared && store.deleteCooldown(cd.accountId, cd.family, cd.scopeType)) {
+                        eventBus.emit('cooldowns', store.listCooldowns(Date.now()));
+                      }
+                    } else if (store.deleteCooldown(cd.accountId, cd.family, cd.scopeType)) {
+                      eventBus.emit('cooldowns', store.listCooldowns(Date.now()));
+                    }
+                  }
+                }
+              }
             } else {
-              const deleted = store.deleteCooldown(accountId, '*', 'global');
+              let deleted = store.deleteCooldown(accountId, '*', 'global');
+              if (becameReady) {
+                for (const cd of store.listCooldowns(Date.now())) {
+                  if (cd.accountId === accountId && RESTRICTION_COOLDOWN_REASONS.has(cd.reason)) {
+                    if (store.deleteCooldown(cd.accountId, cd.family, cd.scopeType)) {
+                      deleted = true;
+                    }
+                  }
+                }
+              }
               if (deleted) {
                 eventBus.emit('cooldowns', store.listCooldowns(Date.now()));
               }
@@ -764,7 +1024,9 @@ export function createApp(options: AppOptions = {}) {
         }
 
         if (req.method === 'POST' && subPath === 'refresh') {
-          const updated = await accountManager.refreshAccount(accountId);
+          const body = (await req.json().catch(() => ({}))) as { clearRestriction?: unknown } | null;
+          const clearRestriction = body?.clearRestriction === true;
+          const updated = await accountManager.refreshAccount(accountId, { clearRestriction });
           if (!updated) return Response.json({ error: 'Account not found' }, { status: 404 });
           eventBus.emit('accounts', accountManager.listAccounts());
           return Response.json(enrichAccount(updated));
@@ -863,11 +1125,31 @@ export function createApp(options: AppOptions = {}) {
         const requestId = decodedRequestId.value;
         const controller = inFlightControllers.get(requestId);
         if (controller) {
-          controller.abort();
+          if (!controller.signal.aborted) {
+            controller.abort();
+            return Response.json({ ok: true, cancelled: true });
+          }
+          eventBus.ensureRequestFinished(requestId, { state: 'cancelled', httpStatus: 499 });
           inFlightControllers.delete(requestId);
-          return Response.json({ ok: true, cancelled: true });
+          return Response.json({ ok: true, cancelled: true, forced: true });
         }
-        return Response.json({ ok: false, cancelled: false }, { status: 404 });
+        const existing = eventBus.getRequest(requestId);
+        if (existing && existing.state === 'running') {
+          eventBus.finishRequest(requestId, { state: 'cancelled', httpStatus: 499 });
+          return Response.json({ ok: true, cancelled: true, reconciled: true });
+        }
+        if (existing) {
+          return Response.json({
+            ok: true,
+            cancelled: false,
+            alreadyFinished: true,
+            state: existing.state,
+          });
+        }
+        return Response.json(
+          { ok: false, cancelled: false, error: 'Request not found' },
+          { status: 404 },
+        );
       }
 
       // The 8046 console proxies this read-only catalog after console authentication.
@@ -964,6 +1246,7 @@ export function createApp(options: AppOptions = {}) {
         try {
           validateSensitiveFilterPatch(body as Record<string, unknown>);
           validateRiskControlPatch(body as Record<string, unknown>);
+          validateEngineConfigPatch(body as Record<string, unknown>);
           if ('modelAccountBindings' in patch) {
             patch.modelAccountBindings = normalizeModelAccountBindings(patch.modelAccountBindings);
           }
@@ -974,6 +1257,7 @@ export function createApp(options: AppOptions = {}) {
           );
         }
         updateConfig(patch);
+        tuiPool?.dropMismatchedMinimalSpares(resolveTuiMinimalMode(getConfig()));
         const pub = getManagementConfig();
         eventBus.emit('config', pub);
         return Response.json(pub);
@@ -1104,6 +1388,10 @@ export function installProcessErrorGuards(): void {
   });
 }
 
+export function isAuthRecoveryPollingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.AGY_ENABLE_AUTH_RECOVERY_POLLING === 'true';
+}
+
 if (import.meta.main) {
   installProcessErrorGuards();
   void new AccountManager()
@@ -1114,49 +1402,70 @@ if (import.meta.main) {
     .catch((err) => {
       console.error('[agy-gemini-8048] failed to sync missing account emails:', err);
     });
+  const startupOAuthTimer = setTimeout(() => {
+    void new AccountManager()
+      .checkAllOAuthTokens({ includeDisabled: false })
+      .then((res) => {
+        console.log(
+          `[agy-gemini-8048] startup OAuth check: total=${res.total} valid=${res.valid} expired=${res.expired} missing=${res.missing} transient=${res.transient} changed=${res.changed}`,
+        );
+      })
+      .catch((err) => {
+        console.error('[agy-gemini-8048] startup OAuth check failed:', err);
+      });
+  }, 2000);
+  if (typeof startupOAuthTimer.unref === 'function') startupOAuthTimer.unref();
   const config = getConfig();
+  const reconciled = eventBus.reconcileOrphanRunningRequests();
+  if (reconciled > 0) {
+    console.log(`[agy-gemini-8048] reconciled ${reconciled} orphan running request(s) from previous process`);
+  }
   const app = createApp();
   const server = Bun.serve({
     hostname: config.host || '127.0.0.1',
     port: config.port,
     idleTimeout: 255,
-    fetch: app.fetch,
+    fetch: (req, srv) => app.fetch(req, srv),
   });
   console.log(`[agy-gemini-8048] listening on http://${server.hostname}:${server.port}`);
   void app.prewarm().catch((err) => {
     console.error('[agy-gemini-8048] prewarm failed:', err);
   });
 
-  // 认证自愈：出口网络恢复后，把因认证失败被下线的账号重新拉回可用池，
-  // 避免网络抖动一次就把整池账号留在 auth_required。
-  const authRecoveryManager = new AccountManager();
-  let authRecoveryInFlight = false;
-  const authRecoveryTimer = setInterval(async () => {
-    if (authRecoveryInFlight) return;
-    authRecoveryInFlight = true;
-    try {
-      const pending = store.listAccounts().filter((account) => account.status === 'auth_required');
-      for (const account of pending) {
-        try {
-          await authRecoveryManager.refreshAccount(account.id);
-        } catch {
-          // 刷新失败就等下一轮，不影响主服务
+  let authRecoveryTimer: ReturnType<typeof setInterval> | undefined;
+  if (isAuthRecoveryPollingEnabled()) {
+    // 认证自愈：出口网络恢复后，把因认证失败被下线的账号重新拉回可用池，
+    // 避免网络抖动一次就把整池账号留在 auth_required。
+    const authRecoveryManager = new AccountManager();
+    let authRecoveryInFlight = false;
+    authRecoveryTimer = setInterval(async () => {
+      if (authRecoveryInFlight) return;
+      authRecoveryInFlight = true;
+      try {
+        const pending = store.listAccounts().filter((account) => account.status === 'auth_required');
+        for (const account of pending) {
+          try {
+            await authRecoveryManager.refreshAccount(account.id);
+          } catch {
+            // 刷新失败就等下一轮，不影响主服务
+          }
         }
+      } catch (err) {
+        console.error('[agy-gemini-8048] auth recovery failed:', err);
+      } finally {
+        authRecoveryInFlight = false;
       }
-    } catch (err) {
-      console.error('[acp-8048] auth recovery failed:', err);
-    } finally {
-      authRecoveryInFlight = false;
-    }
-  }, 10 * 60_000);
-  if (typeof authRecoveryTimer.unref === 'function') authRecoveryTimer.unref();
+    }, 10 * 60_000);
+    authRecoveryTimer.unref?.();
+  }
 
   let shuttingDown = false;
   const handleShutdown = (signalName: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[agy-gemini-8048] received ${signalName}, draining...`);
-    clearInterval(authRecoveryTimer);
+    clearTimeout(startupOAuthTimer);
+    if (authRecoveryTimer) clearInterval(authRecoveryTimer);
     const forceExitTimer = setTimeout(() => {
       console.error('[agy-gemini-8048] graceful shutdown timed out after 5000ms, forcing exit');
       process.exit(1);

@@ -1,9 +1,11 @@
+import type { EngineKind } from "../engine/types";
+import { MAX_URL_REASON_TEXT_LEN, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN, truncateWithUrlProtection } from "../engine/errors";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { AcpConnection } from "../acp/connection";
-import { buildAgyWorkerArgs, buildIsolatedAgyEnv, ensureIsolatedHomeStructure, getDataRoot, resolveAgyBinary } from "../acp/env";
+import type { AcpConnection } from "../acp/connection";
+import { ensureIsolatedHomeStructure, getDataRoot } from "../acp/env";
 import { getConfig, resolveEffectiveProxy } from "../config/settings";
 import { resolveEffectiveProxy as resolveOutboundProxy } from "./system-proxy";
 import { store } from "../db/store";
@@ -11,10 +13,13 @@ import { eventBus } from "../logs/events";
 import { checkProxyReachable, detectExitIpDrift, probeAccountExit } from "./exit-probe";
 import { authorizeSingleAccountOAuth } from "./chrome-scan";
 import {
+  buildCodeAssistUserAgent,
   createUsageReader,
   fetchAccountQuota,
   isLegacyDirectQuotaEnabled,
   mergeUsageSnapshotWithPreviousModels,
+  mergeProtectedQuotaSnapshot,
+  parseCodeAssistTier as parseCodeAssistTierFromQuota,
   type Quota403Restriction,
   type UsageReader,
 } from "./quota";
@@ -29,9 +34,11 @@ export const GOOGLE_CLIENT_SECRET =
   ["GOCSPX", "K58FWR486LdLJ1mLB8sXC4z6qDAf"].join("-");
 export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo?alt=json";
-const LOAD_CODE_ASSIST_URL =
-  "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
-const CODE_ASSIST_USER_AGENT = "antigravity/1.15.8 windows/amd64";
+const LOAD_CODE_ASSIST_URLS = [
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+  "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
+  "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+] as const;
 
 /** 探测入口可注入，便于离线单测；默认走官方 loadCodeAssist。 */
 export type TierDetectFetcher = typeof fetch;
@@ -68,12 +75,27 @@ function formatQuotaRestrictionReason(restriction: Quota403Restriction): string 
     restriction.kind === "validation_required"
       ? "Account verification required"
       : "Account restricted (ToS violation)";
-  const base = `${prefix}: ${restriction.message}`;
+  const base = `${prefix}: ${restriction.message}`.replace(/\\u0026/gi, "&");
+  const url = restriction.validationUrl;
   const withUrl =
-    restriction.validationUrl && !base.includes(restriction.validationUrl)
-      ? `${base} (${restriction.validationUrl})`
+    url && !base.includes(url)
+      ? `${base} (${url})`
       : base;
-  return withUrl.slice(0, 1000);
+  if (withUrl.length <= MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN) {
+    return withUrl;
+  }
+  if (url) {
+    const suffix = ` (${url})`;
+    const urlEnd = base.indexOf(url) + url.length;
+    if (base.includes(url) && urlEnd <= MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN) {
+      return withUrl.slice(0, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN);
+    }
+    const baseWithoutUrl = base.includes(url) ? base.slice(0, base.indexOf(url)).trimEnd() : base;
+    const maxBaseLen = Math.max(0, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN - suffix.length);
+    const trimmedBase = baseWithoutUrl.slice(0, maxBaseLen).trimEnd();
+    return trimmedBase ? `${trimmedBase}${suffix}` : url;
+  }
+  return truncateWithUrlProtection(withUrl, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN);
 }
 
 let testUsageReader: UsageReader | undefined;
@@ -115,41 +137,15 @@ export function classifyAcpProbeError(
 }
 
 /**
- * 从 loadCodeAssist 响应中解析账号等级。
- * 优先 paidTier/paid_tier，其次兜底 currentTier/current_tier；
- * 命中 id 含 pro/ultra 视为 pro，明确存在但不含则 standard，无字段返回 null。
+ * 从 loadCodeAssist 响应中解析账号等级（转调 quota.ts 统一实现）。
  */
 export function parseCodeAssistTier(payload: Record<string, unknown>): AccountTier | null {
-  if (!payload || typeof payload !== "object") return null;
-
-  const readTierId = (value: unknown): string | null => {
-    if (typeof value === "string" && value.trim()) return value.trim();
-    if (value && typeof value === "object") {
-      const id = (value as Record<string, unknown>).id;
-      if (typeof id === "string" && id.trim()) return id.trim();
-    }
-    return null;
-  };
-
-  let tierId: string | null = null;
-  for (const key of ["paidTier", "paid_tier"] as const) {
-    tierId = readTierId(payload[key]);
-    if (tierId) break;
-  }
-  if (!tierId) {
-    for (const key of ["currentTier", "current_tier"] as const) {
-      tierId = readTierId(payload[key]);
-      if (tierId) break;
-    }
-  }
-
-  if (!tierId) return null;
-  const lowered = tierId.toLowerCase();
-  return lowered.includes("pro") || lowered.includes("ultra") ? "pro" : "standard";
+  return parseCodeAssistTierFromQuota(payload);
 }
 
 /**
  * 真实调用 Google Cloud Code loadCodeAssist 探测账号等级。
+ * 按 daily-cloudcode-pa -> daily-cloudcode-pa.sandbox -> cloudcode-pa 顺序回退；
  * 网络/HTTP 失败一律返回 null，由调用方决定是否保留原值。
  */
 export async function detectAccountTier(
@@ -160,27 +156,33 @@ export async function detectAccountTier(
   if (!token) return null;
 
   const effectiveProxy = resolveOutboundProxy(proxyUrl) ?? "";
-  const init: RequestInit & { proxy?: string } = {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      "User-Agent": CODE_ASSIST_USER_AGENT,
-    },
-    body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
-    signal: AbortSignal.timeout(8000),
-  };
-  if (effectiveProxy) init.proxy = effectiveProxy;
+  const userAgent = buildCodeAssistUserAgent();
 
-  try {
-    const resp = await tierDetectFetcher(LOAD_CODE_ASSIST_URL, init);
-    if (!resp.ok) return null;
-    const json = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!json || typeof json !== "object") return null;
-    return parseCodeAssistTier(json);
-  } catch {
-    return null;
+  for (const url of LOAD_CODE_ASSIST_URLS) {
+    const init: RequestInit & { proxy?: string } = {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "User-Agent": userAgent,
+      },
+      body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
+      signal: AbortSignal.timeout(8000),
+    };
+    if (effectiveProxy) init.proxy = effectiveProxy;
+
+    try {
+      const resp = await tierDetectFetcher(url, init);
+      if (!resp.ok) continue;
+      const json = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!json || typeof json !== "object") continue;
+      const tier = parseCodeAssistTier(json);
+      if (tier) return tier;
+    } catch {
+      // 单个端点失败时继续回退下一个端点
+    }
   }
+  return null;
 }
 
 export interface ImportTokenItemResult {
@@ -197,6 +199,122 @@ export interface ImportRefreshTokensResult {
   updated: number;
   failed: number;
   results: ImportTokenItemResult[];
+}
+
+export interface SyncDesktopOAuthTokenInput {
+  refreshToken: string;
+  accessToken?: string;
+  expiresIn?: number;
+  idToken?: string;
+  email?: string;
+  proxyUrl?: string;
+}
+
+export interface SyncDesktopOAuthTokenResult {
+  ok: true;
+  action: "updated" | "created";
+  id: string;
+  email: string;
+  status: "ready";
+  token: {
+    accessToken: string;
+    refreshToken: string;
+    expiresIn: number;
+    idToken: string | null;
+  };
+}
+
+export const OAUTH_EXPIRED_REASON = "OAuth refresh_token 已失效 (invalid_grant)，请重新登录";
+export const OAUTH_MISSING_REASON = "Missing OAuth refresh_token，请重新登录";
+
+export function isOAuthRelatedReason(reason: string): boolean {
+  const trimmed = reason.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    /terms of service|violation|eligibility check|validation_required|suspended|banned|403|forbidden/.test(
+      lower
+    )
+  ) {
+    return false;
+  }
+  return /invalid_grant|refresh_token|missing oauth|oauth|401|unauthenticated/.test(lower);
+}
+
+export function applyOAuthHealthToAccount(
+  accountId: string,
+  expectedHomeDir: string,
+  outcome: "valid" | "expired" | "missing"
+): boolean {
+  const latest = store.getAccount(accountId);
+  if (!latest || latest.homeDir !== expectedHomeDir) return false;
+
+  let nextStatus: AccountStatus = latest.status;
+  let nextStatusReason = latest.statusReason;
+
+  if (outcome === "expired" || outcome === "missing") {
+    const reason = outcome === "expired" ? OAUTH_EXPIRED_REASON : OAUTH_MISSING_REASON;
+    if (latest.status === "disabled") {
+      if (!latest.statusReason.trim() || isOAuthRelatedReason(latest.statusReason)) {
+        nextStatusReason = reason;
+      }
+    } else if (latest.status === "ready" || latest.status === "auth_required") {
+      nextStatus = "auth_required";
+      nextStatusReason = reason;
+    } else if (latest.status === "restricted") {
+      if (!latest.statusReason.trim() || isOAuthRelatedReason(latest.statusReason)) {
+        nextStatusReason = reason;
+      }
+    }
+  } else {
+    if (latest.status === "disabled") {
+      if (isOAuthRelatedReason(latest.statusReason)) {
+        nextStatusReason = "";
+      }
+    } else if (latest.status === "auth_required") {
+      nextStatus = "ready";
+      nextStatusReason = "";
+    } else if (latest.status === "ready" && isOAuthRelatedReason(latest.statusReason)) {
+      nextStatusReason = "";
+    }
+  }
+
+  if (nextStatus === latest.status && nextStatusReason === latest.statusReason) {
+    return false;
+  }
+
+  const now = Date.now();
+  store.upsertAccount({
+    ...latest,
+    status: nextStatus,
+    statusReason: nextStatusReason,
+    updatedAt: now,
+  });
+  if (outcome === "valid" && latest.status === "auth_required") {
+    if (store.deleteCooldown(latest.id, "*", "global")) {
+      eventBus.emit("cooldowns", store.listCooldowns(now));
+    }
+  }
+  return true;
+}
+
+export type CheckOAuthTokenOutcome = "valid" | "expired" | "missing" | "transient";
+
+export interface CheckOAuthDetail {
+  id: string;
+  email: string;
+  status: AccountStatus;
+  result: CheckOAuthTokenOutcome;
+}
+
+export interface CheckAllOAuthResult {
+  total: number;
+  valid: number;
+  expired: number;
+  missing: number;
+  transient: number;
+  changed: number;
+  details: CheckOAuthDetail[];
 }
 
 export interface DetectTierDetail {
@@ -235,9 +353,26 @@ store.upsertCooldown = (cooldown) => {
   }
 };
 
+export const RESTRICTION_COOLDOWN_REASONS: ReadonlySet<string> = new Set([
+  "VALIDATION_REQUIRED",
+  "ACCOUNT_DISABLED_REFUSED",
+  "RESTRICTED",
+]);
+
 function findGlobalCooldown(accountId: string, now?: number): CooldownRecord | undefined {
   return store.listCooldowns(now).find((entry) =>
     entry.accountId === accountId && entry.family === "*" && entry.scopeType === "global");
+}
+
+const PROBE_ERROR_COOLDOWN_MS = 60_000;
+
+function recordOAuthProbeError(accountId: string, err: unknown): void {
+  const now = Date.now();
+  const code = err instanceof OAuthRefreshError && err.kind === "transient"
+    ? "OAUTH_REFRESH_TRANSIENT"
+    : "OAUTH_REFRESH_ERROR";
+  const message = err instanceof Error ? err.message : String(err);
+  store.setOperationCooldown(accountId, "probe_error", now + PROBE_ERROR_COOLDOWN_MS, (code + ": " + message).slice(0, 200), now);
 }
 
 const quotaWaiters: Array<() => void> = [];
@@ -268,10 +403,69 @@ function readOAuthRefreshToken(homeDir: string): string | null {
   return readOAuthCredentials(homeDir)?.refreshToken || null;
 }
 
-class OAuthRefreshError extends Error {
-  constructor(message: string, readonly kind: "permanent" | "transient" | "other", options?: ErrorOptions) {
+export class OAuthRefreshError extends Error {
+  readonly httpStatus?: number;
+  readonly oauthCode?: string;
+
+  constructor(
+    message: string,
+    readonly kind: "permanent" | "transient" | "other",
+    options?: ErrorOptions & { httpStatus?: number; oauthCode?: string }
+  ) {
     super(message, options);
+    this.httpStatus = options?.httpStatus;
+    this.oauthCode = options?.oauthCode;
   }
+}
+
+export class OAuthIdentityVerificationError extends Error {}
+
+const SAFE_OAUTH_ERROR_CODES = new Set([
+  "invalid_grant",
+  "unauthorized_client",
+  "invalid_client",
+  "access_denied",
+  "invalid_request",
+  "unsupported_grant_type",
+  "invalid_scope",
+  "temporarily_unavailable",
+  "server_error",
+]);
+
+function sanitizeOAuthErrorDetail(
+  rawCode: string,
+  httpStatus: number
+): { safeCode: string; detail: string } {
+  const normalized = rawCode.trim().toLowerCase();
+  if (SAFE_OAUTH_ERROR_CODES.has(normalized)) {
+    return { safeCode: normalized, detail: normalized };
+  }
+  if (!normalized && Number.isInteger(httpStatus) && httpStatus >= 400) {
+    return { safeCode: `http_${httpStatus}`, detail: `HTTP ${httpStatus}` };
+  }
+  return { safeCode: "oauth_error", detail: "oauth_error" };
+}
+
+function sanitizeNetworkErrorMessage(cause: unknown, secretToRedact: string): string {
+  const raw = cause instanceof Error ? cause.message : String(cause);
+  const trimmed = raw.trim();
+  if (!trimmed) return "network_error";
+  if (
+    (secretToRedact && trimmed.includes(secretToRedact)) ||
+    trimmed.length > 100 ||
+    /[\r\n]/.test(trimmed) ||
+    /https?:\/\/|refresh_token|access_token|id_token|client_secret|bearer\s+|1\/\/|ya29\./i.test(trimmed)
+  ) {
+    const errCode =
+      cause &&
+      typeof cause === "object" &&
+      "code" in cause &&
+      typeof (cause as { code?: unknown }).code === "string"
+        ? (cause as { code: string }).code.trim()
+        : "";
+    return errCode && /^[A-Za-z0-9_.-]{1,40}$/.test(errCode) ? errCode : "network_error";
+  }
+  return trimmed;
 }
 
 async function exchangeOAuthRefreshToken(refreshToken: string, proxy?: string) {
@@ -292,44 +486,95 @@ async function exchangeOAuthRefreshToken(refreshToken: string, proxy?: string) {
   try {
     response = await fetch(GOOGLE_TOKEN_URL, init);
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : String(cause);
+    const message = sanitizeNetworkErrorMessage(cause, refreshToken);
     throw new OAuthRefreshError(message, "transient", { cause });
   }
   const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   const accessToken = typeof data?.access_token === "string" ? data.access_token.trim() : "";
   if (!response.ok || !accessToken) {
-    const code = typeof data?.error === "string" ? data.error.trim() : "";
-    const description = typeof data?.error_description === "string" ? data.error_description.trim() : "";
-    const detail = [code, description].filter(Boolean).join(": ") || `HTTP ${response.status}`;
-    const permanent = response.status === 401 || response.status === 403 ||
-      (response.status === 400 && code === "invalid_grant");
+    const rawCode = typeof data?.error === "string" ? data.error : "";
+    const { safeCode, detail } = sanitizeOAuthErrorDetail(rawCode, response.status);
+    const permanent = safeCode === "invalid_grant";
     const transient = response.status === 408 || response.status === 429 || response.status >= 500;
     const kind = permanent ? "permanent" : transient ? "transient" : "other";
-    throw new OAuthRefreshError(`OAuth refresh failed (${detail})`, kind);
+    throw new OAuthRefreshError(`OAuth refresh failed (${detail})`, kind, {
+      httpStatus: response.status,
+      oauthCode: safeCode,
+    });
   }
 
   return {
     accessToken,
     refreshToken: typeof data?.refresh_token === "string" ? data.refresh_token.trim() || refreshToken : refreshToken,
     expiresIn: typeof data?.expires_in === "number" && Number.isFinite(data.expires_in) ? data.expires_in : 3600,
+    idToken: typeof data?.id_token === "string" ? data.id_token.trim() || undefined : undefined,
   };
 }
 
-function writeIsolatedAgyOAuthToken(
+function extractEmailFromIdToken(idToken?: string): string {
+  const raw = typeof idToken === "string" ? idToken.trim() : "";
+  if (!raw) return "";
+  const parts = raw.split(".");
+  if (parts.length < 2 || !parts[1]) return "";
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as Record<string, unknown>;
+    const email = typeof payload?.email === "string" ? payload.email.trim() : "";
+    return email.includes("@") ? email : "";
+  } catch {
+    return "";
+  }
+}
+
+export function writeIsolatedAgyOAuthToken(
   isolatedHomeDir: string,
   params: {
     accessToken: string;
     refreshToken: string;
     expiresIn: number;
+    idToken?: string;
+    idTokenEmail?: string;
+    preserveExistingMeta?: boolean;
   }
 ): void {
   const appDataDir = path.join(isolatedHomeDir, ".gemini", "antigravity-cli");
   const cacheDir = path.join(appDataDir, "cache");
   fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
 
+  const tokenFile = path.join(appDataDir, "antigravity-oauth-token");
+  let existingIdToken = "";
+  let existingIdTokenEmail = "";
+  if (params.preserveExistingMeta !== false) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(tokenFile, "utf8")) as Record<string, unknown>;
+      const nestedToken =
+        parsed?.token && typeof parsed.token === "object"
+          ? (parsed.token as Record<string, unknown>)
+          : undefined;
+      const rawIdToken =
+        typeof parsed?.id_token === "string"
+          ? parsed.id_token
+          : typeof nestedToken?.id_token === "string"
+            ? nestedToken.id_token
+            : "";
+      const rawIdTokenEmail =
+        typeof parsed?.id_token_email === "string"
+          ? parsed.id_token_email
+          : typeof nestedToken?.id_token_email === "string"
+            ? nestedToken.id_token_email
+            : "";
+      existingIdToken = rawIdToken.trim();
+      existingIdTokenEmail = rawIdTokenEmail.trim();
+    } catch {
+      // Ignore missing or malformed existing token files.
+    }
+  }
+
+  const resolvedIdToken = params.idToken?.trim() || existingIdToken;
+  const resolvedIdTokenEmail = params.idTokenEmail?.trim() || existingIdTokenEmail;
+
   const expiresIn = Math.max(0, Math.trunc(params.expiresIn));
   const expiryIso = new Date(Date.now() + expiresIn * 1000).toISOString();
-  const tokenPayload = JSON.stringify({
+  const payloadObj: Record<string, unknown> = {
     token: {
       access_token: params.accessToken,
       token_type: "Bearer",
@@ -338,9 +583,11 @@ function writeIsolatedAgyOAuthToken(
       expires_in: expiresIn,
     },
     auth_method: "consumer",
-  });
+  };
+  if (resolvedIdToken) payloadObj.id_token = resolvedIdToken;
+  if (resolvedIdTokenEmail) payloadObj.id_token_email = resolvedIdTokenEmail;
+  const tokenPayload = JSON.stringify(payloadObj);
 
-  const tokenFile = path.join(appDataDir, "antigravity-oauth-token");
   const tokenTmp = `${tokenFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   fs.writeFileSync(tokenTmp, tokenPayload, { mode: 0o600 });
   fs.renameSync(tokenTmp, tokenFile);
@@ -404,6 +651,7 @@ function parseRefreshTokens(rawText: string): string[] {
 }
 
 export interface CreateAccountInput {
+  engineOverride?: EngineKind | null;
   id?: string;
   label: string;
   email?: string;
@@ -416,6 +664,7 @@ export interface CreateAccountInput {
 }
 
 export interface UpdateAccountPatch {
+  engineOverride?: EngineKind | null;
   label?: string;
   email?: string;
   proxyUrl?: string;
@@ -621,8 +870,12 @@ function renewAccountOAuth(
     proxy,
     refreshToken,
     result: exchangeOAuthRefreshToken(refreshToken, proxy).then((tokens) => {
-      if (store.getAccount(account.id)?.homeDir !== account.homeDir) return null;
-      writeIsolatedAgyOAuthToken(account.homeDir, tokens);
+      const latest = store.getAccount(account.id);
+      if (latest?.homeDir !== account.homeDir) return null;
+      writeIsolatedAgyOAuthToken(account.homeDir, {
+        ...tokens,
+        idTokenEmail: latest.email || account.email || undefined,
+      });
       renewal.refreshToken = tokens.refreshToken;
       return tokens;
     }),
@@ -634,6 +887,7 @@ function renewAccountOAuth(
 export class AccountManager {
   private readonly quotaJobs = new Map<string, Promise<AccountRecord | null>>();
   private bulkQuotaJob?: Promise<{ refreshed: number; failed: number; accounts: AccountRecord[] }>;
+  private readonly oauthCheckJobs = new Map<boolean, Promise<CheckAllOAuthResult>>();
   private readonly defaultUsageReader: UsageReader = createUsageReader({
     readCredentials: readOAuthCredentials,
   });
@@ -659,6 +913,7 @@ export class AccountManager {
     ensureIsolatedHomeStructure(homeDir);
 
     const record: AccountRecord = {
+      engineOverride: input.engineOverride ?? null,
       id,
       label: input.label.trim() || id,
       email: input.email?.trim() || "",
@@ -695,6 +950,7 @@ export class AccountManager {
 
     const next: AccountRecord = {
       ...existing,
+      engineOverride: patch.engineOverride !== undefined ? patch.engineOverride : existing.engineOverride,
       label: patch.label !== undefined ? patch.label : existing.label,
       email: patch.email !== undefined ? patch.email : existing.email,
       proxyUrl: patch.proxyUrl !== undefined ? patch.proxyUrl : existing.proxyUrl,
@@ -738,7 +994,16 @@ export class AccountManager {
   importLocalAccounts(): AccountRecord[] {
     const imported: AccountRecord[] = [];
     const existing = store.listAccounts();
-    const existingSources = new Set(existing.map((a) => `${a.source}:${a.email || a.label}`));
+    const existingSources = new Set<string>();
+    for (const acc of existing) {
+      existingSources.add(`${acc.source}:${acc.email || acc.label}`);
+      if (acc.source === "local-agy") {
+        existingSources.add("local-agy:default");
+      }
+      if (acc.source === "magpie-agy-acp") {
+        existingSources.add(`magpie-agy-acp:${acc.id.replace(/^magpie_/, "")}`);
+      }
+    }
 
     const userHome = process.env.USERPROFILE || process.env.HOME || os.homedir();
     const localAppData = process.env.LOCALAPPDATA || path.join(userHome, "AppData", "Local");
@@ -847,13 +1112,17 @@ export class AccountManager {
         email = readEmailFromAgyDir(acc.homeDir);
       }
       if (!email) {
-        email = await readEmailFromOAuthToken(acc.homeDir, acc.proxyUrl);
+        const current = store.getAccount(acc.id);
+        if (current && current.homeDir === acc.homeDir && current.status !== "disabled") {
+          email = await readEmailFromOAuthToken(current.homeDir, current.proxyUrl);
+        }
       }
 
       if (email && (email !== acc.email || email !== acc.label)) {
+        const latest = store.getAccount(acc.id);
+        if (!latest || latest.homeDir !== acc.homeDir || latest.email !== acc.email) continue;
         store.upsertAccount({
-          ...acc,
-          modelAccessRule: undefined,
+          ...latest,
           email,
           label: email,
           updatedAt: Date.now(),
@@ -900,50 +1169,15 @@ export class AccountManager {
       const index = i + 1;
 
       try {
-        const tokenFetchInit: RequestInit & { proxy?: string } = {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            client_id: GOOGLE_CLIENT_ID,
-            client_secret: GOOGLE_CLIENT_SECRET,
-            refresh_token: refreshToken,
-            grant_type: "refresh_token",
-          }),
-        };
-        if (proxy) tokenFetchInit.proxy = proxy;
-
-        const tokenResp = await fetch(GOOGLE_TOKEN_URL, tokenFetchInit);
-        const tokenJson = (await tokenResp.json().catch(() => ({}))) as Record<string, unknown>;
-        if (!tokenResp.ok || typeof tokenJson.access_token !== "string") {
-          const errDesc =
-            typeof tokenJson.error_description === "string"
-              ? tokenJson.error_description
-              : typeof tokenJson.error === "string"
-                ? tokenJson.error
-                : `HTTP ${tokenResp.status}`;
-          failed++;
-          results.push({
-            index,
-            email: "",
-            id: "",
-            action: "failed",
-            ok: false,
-            error: `Token exchange failed: ${errDesc}`,
-          });
-          continue;
-        }
-
-        const accessToken = tokenJson.access_token;
-        const expiresIn =
-          typeof tokenJson.expires_in === "number" && Number.isFinite(tokenJson.expires_in)
-            ? tokenJson.expires_in
-            : 3600;
+        const exchanged = await exchangeOAuthRefreshToken(refreshToken, proxy);
+        const accessToken = exchanged.accessToken;
 
         // 顺带真实探测账号等级（失败不阻断导入，保留原值）
         const detectedTier = await detectAccountTier(accessToken, proxy);
 
         const userFetchInit: RequestInit & { proxy?: string } = {
           headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(10_000),
         };
         if (proxy) userFetchInit.proxy = proxy;
 
@@ -965,14 +1199,16 @@ export class AccountManager {
         if (existing) {
           ensureIsolatedHomeStructure(existing.homeDir);
           writeIsolatedAgyOAuthToken(existing.homeDir, {
-            accessToken,
-            refreshToken,
-            expiresIn,
+            accessToken: exchanged.accessToken,
+            refreshToken: exchanged.refreshToken,
+            expiresIn: exchanged.expiresIn,
+            idToken: exchanged.idToken,
+            idTokenEmail: email || existing.email || undefined,
+            preserveExistingMeta: false,
           });
           const now = Date.now();
           store.upsertAccount({
             ...existing,
-            modelAccessRule: undefined,
             ...(detectedTier ? { tier: detectedTier } : {}),
             status: "ready",
             statusReason: "",
@@ -995,9 +1231,12 @@ export class AccountManager {
           const homeDir = path.join(getAccountsBaseDir(), id);
           ensureIsolatedHomeStructure(homeDir);
           writeIsolatedAgyOAuthToken(homeDir, {
-            accessToken,
-            refreshToken,
-            expiresIn,
+            accessToken: exchanged.accessToken,
+            refreshToken: exchanged.refreshToken,
+            expiresIn: exchanged.expiresIn,
+            idToken: exchanged.idToken,
+            idTokenEmail: email || undefined,
+            preserveExistingMeta: false,
           });
           const acc = this.createAccount({
             id,
@@ -1040,6 +1279,139 @@ export class AccountManager {
   }
 
   /**
+   * 同步桌面端 OAuth 凭据到网关：验证 refresh_token 后更新已有账号或新建 desktop-sync 账号
+   */
+  async syncDesktopOAuthToken(
+    input: SyncDesktopOAuthTokenInput
+  ): Promise<SyncDesktopOAuthTokenResult> {
+    const refreshToken = typeof input.refreshToken === "string" ? input.refreshToken.trim() : "";
+    if (!refreshToken) {
+      throw new Error("refreshToken is required");
+    }
+
+    const inputEmail = typeof input.email === "string" ? input.email.trim() : "";
+    const preMatched = inputEmail
+      ? store.listAccounts().find((a) => a.email && a.email.toLowerCase() === inputEmail.toLowerCase())
+      : undefined;
+    const cfg = getConfig();
+    const proxy =
+      resolveEffectiveProxy(preMatched?.proxyUrl?.trim() || input.proxyUrl?.trim(), cfg) ??
+      resolveOutboundProxy();
+
+    const tokens = await exchangeOAuthRefreshToken(refreshToken, proxy);
+
+    let verifiedEmail = "";
+    try {
+      const userInit: RequestInit & { proxy?: string } = {
+        headers: { Authorization: `Bearer ${tokens.accessToken}` },
+        signal: AbortSignal.timeout(10_000),
+      };
+      if (proxy) userInit.proxy = proxy;
+      const userResp = await fetch(GOOGLE_USERINFO_URL, userInit);
+      if (userResp.ok) {
+        const userJson = (await userResp.json().catch(() => null)) as Record<string, unknown> | null;
+        const candidate = typeof userJson?.email === "string" ? userJson.email.trim() : "";
+        if (candidate.includes("@")) {
+          verifiedEmail = candidate;
+        }
+      }
+    } catch {
+      // userinfo 请求失败时回退解析 id_token 或入参 email
+    }
+
+    if (!verifiedEmail) {
+      verifiedEmail = extractEmailFromIdToken(tokens.idToken);
+    }
+    if (!verifiedEmail || !verifiedEmail.includes("@")) {
+      throw new OAuthIdentityVerificationError("Unable to verify Google account email");
+    }
+
+    const matches = store
+      .listAccounts()
+      .filter((a) => a.email && a.email.trim().toLowerCase() === verifiedEmail.toLowerCase());
+    if (matches.length > 1) {
+      throw new Error(`Multiple accounts matched email '${verifiedEmail}'`);
+    }
+
+    const resolvedIdToken = tokens.idToken;
+    const tokenSummary = {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      idToken: tokens.idToken ?? null,
+    };
+    const existing = matches[0];
+    if (existing) {
+      ensureIsolatedHomeStructure(existing.homeDir);
+      writeIsolatedAgyOAuthToken(existing.homeDir, {
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresIn: tokens.expiresIn,
+        idToken: resolvedIdToken,
+        idTokenEmail: verifiedEmail,
+        preserveExistingMeta: false,
+      });
+      const now = Date.now();
+      store.upsertAccount({
+        ...existing,
+        email: verifiedEmail,
+        status: "ready",
+        statusReason: "",
+        lastVerifiedAt: now,
+        updatedAt: now,
+      });
+      if (store.deleteCooldown(existing.id, "*", "global")) {
+        eventBus.emit("cooldowns", store.listCooldowns(now));
+      }
+      this.emitAccounts();
+      return {
+        ok: true,
+        action: "updated",
+        id: existing.id,
+        email: verifiedEmail,
+        status: "ready",
+        token: tokenSummary,
+      };
+    }
+
+    const id = `dt_${randomUUID().slice(0, 8)}`;
+    const homeDir = path.join(getAccountsBaseDir(), id);
+    ensureIsolatedHomeStructure(homeDir);
+    writeIsolatedAgyOAuthToken(homeDir, {
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+      idToken: resolvedIdToken,
+      idTokenEmail: verifiedEmail,
+      preserveExistingMeta: false,
+    });
+    const created = this.createAccount({
+      id,
+      label: verifiedEmail,
+      email: verifiedEmail,
+      source: "desktop-sync",
+      homeDir,
+      proxyUrl: input.proxyUrl?.trim() || "",
+      status: "ready",
+    });
+    const now = Date.now();
+    store.upsertAccount({
+      ...created,
+      lastVerifiedAt: now,
+      updatedAt: now,
+    });
+    this.emitAccounts();
+    return {
+      ok: true,
+      action: "created",
+      id,
+      email: verifiedEmail,
+      status: "ready",
+      token: tokenSummary,
+    };
+  }
+
+  /**
    * 拉起 Chrome 完成单账号 OAuth 授权，换取并写入 Token 后更新状态为 ready
    */
   async triggerCliLogin(accountId: string): Promise<{ ok: boolean; message: string }> {
@@ -1057,12 +1429,33 @@ export class AccountManager {
         proxyUrl,
       });
       const tokens = await exchangeOAuthRefreshToken(refreshToken, proxyUrl);
-      writeIsolatedAgyOAuthToken(acc.homeDir, tokens);
+      const profileRequest: RequestInit & { proxy?: string } = {
+        headers: { Authorization: `Bearer ${tokens.accessToken}` },
+        signal: AbortSignal.timeout(10_000),
+        ...(proxyUrl ? { proxy: proxyUrl } : {}),
+      };
+      const profileResponse = await fetch(GOOGLE_USERINFO_URL, profileRequest);
+      if (!profileResponse.ok) {
+        throw new Error(`Could not verify the authorized Google account (HTTP ${profileResponse.status})`);
+      }
+      const profile = await profileResponse.json() as { email?: unknown };
+      const email = typeof profile.email === "string" ? profile.email.trim() : "";
+      if (!email || (acc.email && email.toLowerCase() !== acc.email.trim().toLowerCase())) {
+        throw new Error("The authorized Google account does not match the selected account");
+      }
+      const latest = store.getAccount(accountId);
+      if (!latest || latest.homeDir !== acc.homeDir || latest.email !== acc.email || latest.status === "disabled") {
+        return { ok: false, message: "Account changed during Chrome OAuth login" };
+      }
+      writeIsolatedAgyOAuthToken(latest.homeDir, {
+        ...tokens,
+        idTokenEmail: email || latest.email || undefined,
+      });
 
       const now = Date.now();
       store.upsertAccount({
-        ...acc,
-        modelAccessRule: undefined,
+        ...latest,
+        email,
         status: "ready",
         statusReason: "",
         lastVerifiedAt: now,
@@ -1076,21 +1469,28 @@ export class AccountManager {
       return { ok: true, message: "Chrome OAuth login succeeded" };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      this.setAccountStatus(accountId, "auth_required", reason);
+      const latest = store.getAccount(accountId);
+      if (latest?.homeDir === acc.homeDir && latest.status !== "disabled") {
+        this.setAccountStatus(accountId, "auth_required", reason);
+      }
       return { ok: false, message: reason };
     }
   }
 
   /**
-   * 刷新探测账号出口 IP 及真实可用性（OAuth 刷新 + agy.exe 轻量 ping 核对）
+   * 刷新账号出口与 OAuth 健康状态，不启动推理会话。
    */
-  refreshAccount(accountId: string): Promise<AccountRecord | null> {
+  refreshAccount(
+    accountId: string,
+    opts?: { clearRestriction?: boolean },
+  ): Promise<AccountRecord | null> {
+    const clearRestriction = Boolean(opts?.clearRestriction);
     return withAccountAuthLock(accountId, async (queue) => {
       const probeStartedAt = Date.now();
       const cooldownProbe: CooldownProbe = { before: findGlobalCooldown(accountId, probeStartedAt), rewritten: false };
       activeCooldownProbes.set(accountId, cooldownProbe);
       try {
-        return await this.refreshAccountNow(accountId, queue, probeStartedAt, cooldownProbe);
+        return await this.refreshAccountNow(accountId, queue, probeStartedAt, cooldownProbe, clearRestriction);
       } finally {
         activeCooldownProbes.delete(accountId);
       }
@@ -1102,9 +1502,11 @@ export class AccountManager {
     queue: AccountAuthQueue,
     probeStartedAt: number,
     cooldownProbe: CooldownProbe,
+    clearRestriction = false,
   ): Promise<AccountRecord | null> {
     const acc = store.getAccount(accountId);
-    if (!acc) return null;
+    if (!acc || acc.status === "disabled") return acc;
+    if (!clearRestriction && store.getOperationCooldown(accountId, "probe_error")) return acc;
 
     const cfg = getConfig();
     const proxy = resolveEffectiveProxy(acc.proxyUrl, cfg) ?? resolveOutboundProxy();
@@ -1115,7 +1517,13 @@ export class AccountManager {
       }
     }
 
+    const beforeProbe = store.getAccount(accountId);
+    if (!beforeProbe || beforeProbe.homeDir !== acc.homeDir) return null;
+    if (beforeProbe.status === "disabled") return beforeProbe;
     const probe = await (acpProbeDeps.probeExit ?? probeAccountExit)(proxy, 4000);
+    const afterProbe = store.getAccount(accountId);
+    if (!afterProbe || afterProbe.homeDir !== acc.homeDir) return null;
+    if (afterProbe.status === "disabled") return afterProbe;
     const probeOk = probe.probeOk ?? Boolean(probe.exitIp?.trim());
     if (!probeOk) {
       console.warn(
@@ -1147,26 +1555,20 @@ export class AccountManager {
       const latest = store.getAccount(accountId);
       if (!latest || latest.homeDir !== acc.homeDir) return null;
 
-      const preservedDisabled = latest.status === "disabled";
-      const effectiveStatus: AccountStatus = preservedDisabled ? "disabled" : status;
-      const rawReason = preservedDisabled ? latest.statusReason : statusReason;
-      const effectiveReason =
-        !probeOk && effectiveStatus === "ready" && !rawReason
-          ? `Exit IP probe failed (keeping cached IP): ${probe.error ?? "unknown"}`
-          : rawReason;
+      if (latest.status === "disabled") return latest;
+      const preserveRestriction = latest.status === "restricted" && !clearRestriction;
+      const effectiveStatus = preserveRestriction ? latest.status : status;
+      let effectiveReason = preserveRestriction ? latest.statusReason : statusReason;
+      if (!probeOk && effectiveStatus === "ready" && !effectiveReason && !preserveRestriction) {
+        effectiveReason = `Exit IP probe failed (keeping cached IP): ${probe.error ?? "unknown"}`;
+      }
       const shouldUpdateExit = probeOk && !preserveExitBaseline;
 
-      const previousQuota = latest.quota;
-      const keepPreviousQuota =
-        Boolean(quotaSnapshot?.error) &&
-        Boolean(previousQuota) &&
-        Object.values(previousQuota!.pools).some(Boolean);
-      const nextQuota =
-        quotaSnapshot === undefined
-          ? undefined
-          : keepPreviousQuota
-            ? { ...previousQuota!, error: quotaSnapshot!.error }
-            : quotaSnapshot;
+      const nextQuota = quotaSnapshot === undefined
+        ? undefined
+        : quotaSnapshot === null
+          ? null
+          : mergeProtectedQuotaSnapshot(latest.quota, quotaSnapshot);
 
       const updated: AccountRecord = {
         ...latest,
@@ -1180,178 +1582,87 @@ export class AccountManager {
         updatedAt: Date.now(),
       };
       store.upsertAccount(updated);
-      const before = cooldownProbe.before;
-      if (probeSucceeded && effectiveStatus === "ready" && before && !cooldownProbe.rewritten) {
-        const current = findGlobalCooldown(latest.id, probeStartedAt);
-        if (current && current.untilMs === before.untilMs && current.reason === before.reason &&
-            current.consecutiveFailures === before.consecutiveFailures && current.lastError === before.lastError &&
-            store.deleteCooldown(latest.id, "*", "global")) {
-          eventBus.emit("cooldowns", store.listCooldowns());
+      if (probeSucceeded && effectiveStatus === "ready") {
+        if (clearRestriction) {
+          let anyDeleted = store.deleteCooldown(latest.id, "*", "global");
+          for (const cd of store.listCooldowns(Date.now())) {
+            if (cd.accountId === latest.id && RESTRICTION_COOLDOWN_REASONS.has(cd.reason)) {
+              if (store.deleteCooldown(cd.accountId, cd.family, cd.scopeType)) {
+                anyDeleted = true;
+              }
+            }
+          }
+          if (anyDeleted) {
+            eventBus.emit("cooldowns", store.listCooldowns(Date.now()));
+          }
+        } else {
+          const before = cooldownProbe.before;
+          if (before && !cooldownProbe.rewritten) {
+            const current = findGlobalCooldown(latest.id, probeStartedAt);
+            if (current && current.untilMs === before.untilMs && current.reason === before.reason &&
+                current.consecutiveFailures === before.consecutiveFailures && current.lastError === before.lastError &&
+                store.deleteCooldown(latest.id, "*", "global")) {
+              eventBus.emit("cooldowns", store.listCooldowns());
+            }
+          }
         }
       }
       this.emitAccounts();
       return updated;
     };
 
-    if (acc.status === "disabled") {
-      return saveResult("disabled", acc.statusReason);
-    }
-
     if (drift?.drifted && cfg.blockOnExitIpDrift) {
       return saveResult("restricted", drift.reason!, undefined, undefined, true);
     }
 
-    // 1. 检查 OAuth token 文件是否存在且含 refresh_token
+    // Validate the isolated refresh token. No ACP session or inference is involved.
     const refreshToken = readOAuthRefreshToken(acc.homeDir);
     if (!refreshToken) {
       return saveResult("auth_required", "Missing OAuth token");
     }
 
-    // 2. 尝试用 refresh_token 刷新 access_token
-    let detectedTier: AccountTier | null = null;
-    let quotaSnapshot: AccountQuotaSnapshot | undefined;
+    let tokens: OAuthTokens | null;
     try {
-      const tokens = await renewAccountOAuth(queue, acc, refreshToken, proxy);
-      if (!tokens) return null;
-
-      // 拿到新 access_token 后顺带真实探测账号等级（仅在显式开启遗留直连开关时才拉取内部配额接口）
-      detectedTier = await detectAccountTier(tokens.accessToken, proxy);
-      if (isLegacyDirectQuotaEnabled()) {
-        try {
-          const quotaRes = await fetchAccountQuota({
-            accessToken: tokens.accessToken,
-            proxyUrl: proxy,
-            projectId: acc.quota?.projectId,
-          });
-          quotaSnapshot = quotaRes.snapshot;
-          if (!detectedTier && quotaRes.detectedTier) {
-            detectedTier = quotaRes.detectedTier;
-          }
-          if (quotaRes.restriction) {
-            return saveResult(
-              "restricted",
-              formatQuotaRestrictionReason(quotaRes.restriction),
-              detectedTier,
-              quotaSnapshot
-            );
-          }
-        } catch (quotaErr) {
-          quotaSnapshot = {
-            fetchedAt: Date.now(),
-            ...(acc.quota?.projectId ? { projectId: acc.quota.projectId } : {}),
-            pools: { gemini_flagship: null, gemini_flash: null, third_party: null },
-            error: quotaErr instanceof Error ? quotaErr.message : String(quotaErr),
-          };
-        }
-      }
+      tokens = await renewAccountOAuth(queue, acc, refreshToken, proxy);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (err instanceof OAuthRefreshError && err.kind === "permanent") {
+      if (
+        err instanceof OAuthRefreshError &&
+        (err.kind === "permanent" || err.httpStatus === 401 || err.httpStatus === 403)
+      ) {
         return saveResult("auth_required", msg.slice(0, 200));
       }
       const latest = store.getAccount(accountId);
       if (!latest || latest.homeDir !== acc.homeDir) return null;
-      const code = err instanceof OAuthRefreshError && err.kind === "transient"
-        ? "OAUTH_REFRESH_TRANSIENT"
-        : "OAUTH_REFRESH_ERROR";
-      return { ...latest, statusReason: `${code}: ${msg}`.slice(0, 200) };
+      if (latest.status !== "disabled") recordOAuthProbeError(accountId, err);
+      return latest;
     }
+    if (!tokens) return null;
 
-    // 3. 使用 agy.exe (AcpConnection) 做真实连接与极短 prompt 核对
-    let conn: AcpProbeConnectionLike | null = null;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const binaryPath = resolveAgyBinary(getConfig().agyPath);
-      const cwd = getDataRoot();
-      const args = buildAgyWorkerArgs({
-        homeDir: acc.homeDir,
-        workspaceDir: cwd,
-      });
-      const env = buildIsolatedAgyEnv({
-        homeDir: acc.homeDir,
-        proxyUrl: proxy,
-        agyPath: binaryPath,
-      });
-
-      let rejectProbeUpdate: ((err: Error) => void) | null = null;
-      const updateErrorPromise = new Promise<never>((_, reject) => {
-        rejectProbeUpdate = reject;
-      });
-      updateErrorPromise.catch(() => {});
-
-      const createConn =
-        acpProbeDeps.createConnection ?? ((opts) => new AcpConnection(opts));
-      conn = createConn({
-        binaryPath,
-        args,
-        cwd,
-        env,
-        onUpdate: (params) => {
-          const update = (params.update ?? params) as Record<string, unknown>;
-          const sessionUpdate =
-            typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
-          if (sessionUpdate === "error") {
-            const msg =
-              typeof update.message === "string"
-                ? update.message
-                : JSON.stringify(update);
-            rejectProbeUpdate?.(new Error(msg));
-            return;
-          }
-          if (sessionUpdate === "agent_message_chunk") {
-            const content = update.content as Record<string, unknown> | undefined;
-            const text = typeof content?.text === "string" ? content.text : "";
-            if (
-              text &&
-              /^\s*⚠\s+/.test(text) &&
-              classifyAcpProbeError(text, "ready").status !== "ready"
-            ) {
-              rejectProbeUpdate?.(new Error(text));
-            }
-          }
-        },
-        onExit: () => {},
-      });
-
-      const timeoutMs = acpProbeDeps.timeoutMs ?? ACP_PROBE_TIMEOUT_MS;
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutTimer = setTimeout(
-          () => reject(new Error("agy.exe probe timeout (50s)")),
-          timeoutMs
-        );
-      });
-
-      await Promise.race([
-        (async () => {
-          await conn!.initialize();
-          const session = await conn!.request<{ sessionId: string }>("session/new", {
-            cwd,
-            mcpServers: [],
-          });
-          await conn!
-            .request("session/set_model", {
-              sessionId: session.sessionId,
-              modelId: "gemini-3.8-flash-low",
-            })
-            .catch(() => {});
-          await conn!.request("session/prompt", {
-            sessionId: session.sessionId,
-            model: "gemini-3.8-flash-low",
-            prompt: [{ type: "text", text: "ping" }],
-          });
-        })(),
-        timeoutPromise,
-        updateErrorPromise,
-      ]);
-
-      return saveResult("ready", "", detectedTier, quotaSnapshot, false, true);
-    } catch (err) {
-      const classified = classifyAcpProbeError(err, acc.status);
-      return saveResult(classified.status, classified.reason, detectedTier, quotaSnapshot);
-    } finally {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      conn?.close();
+    let detectedTier: AccountTier | null = null;
+    let quotaSnapshot: AccountQuotaSnapshot | undefined;
+    const latest = store.getAccount(accountId);
+    if (!latest || latest.homeDir !== acc.homeDir) return null;
+    if (latest.status === "disabled") return latest;
+    if (isLegacyDirectQuotaEnabled()) {
+      try {
+        const quotaRes = await fetchAccountQuota({
+          accessToken: tokens.accessToken,
+          proxyUrl: proxy,
+          projectId: acc.quota?.projectId,
+        });
+        quotaSnapshot = quotaRes.snapshot;
+        detectedTier = quotaRes.detectedTier ?? null;
+      } catch (err) {
+        quotaSnapshot = {
+          fetchedAt: Date.now(),
+          ...(acc.quota?.projectId ? { projectId: acc.quota.projectId } : {}),
+          pools: { gemini_flagship: null, gemini_flash: null, third_party: null },
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     }
+    return saveResult("ready", "", detectedTier, quotaSnapshot, false, true);
   }
 
   /**
@@ -1476,6 +1787,144 @@ export class AccountManager {
     return { total: accounts.length, updated, pro, standard, failed, details };
   }
 
+  /**
+   * 巡检 OAuth refresh_token，有意包含停用账号时才检查这些账号。
+   */
+  checkAllOAuthTokens(opts?: {
+    concurrency?: number;
+    includeDisabled?: boolean;
+  }): Promise<CheckAllOAuthResult> {
+    const includeDisabled = opts?.includeDisabled === true;
+    const existing = this.oauthCheckJobs.get(includeDisabled);
+    if (existing) return existing;
+    const job = Promise.resolve()
+      .then(() => this.checkAllOAuthTokensNow(includeDisabled, opts?.concurrency))
+      .finally(() => { this.oauthCheckJobs.delete(includeDisabled); });
+    this.oauthCheckJobs.set(includeDisabled, job);
+    return job;
+  }
+
+  private async checkAllOAuthTokensNow(includeDisabled: boolean, requestedConcurrency = 4): Promise<CheckAllOAuthResult> {
+    const concurrency = Number.isFinite(requestedConcurrency)
+      ? Math.max(1, Math.min(Math.trunc(requestedConcurrency), 8))
+      : 4;
+
+    const now = Date.now();
+    const targets = store.listAccounts().filter((acc) =>
+      (includeDisabled || acc.status !== "disabled") && !store.getOperationCooldown(acc.id, "probe_error", now));
+
+    let valid = 0;
+    let expired = 0;
+    let missing = 0;
+    let transient = 0;
+    let changed = 0;
+    const details: Array<CheckOAuthDetail | undefined> = new Array(targets.length);
+    let cursor = 0;
+
+    const runOne = async (idx: number) => {
+      const target = targets[idx];
+      if (!target) return;
+      await withAccountAuthLock(target.id, async (queue) => {
+        const current = store.getAccount(target.id);
+        if (!current || (!includeDisabled && current.status === "disabled")) return;
+        if (store.getOperationCooldown(current.id, "probe_error")) return;
+
+        const refreshToken = readOAuthRefreshToken(current.homeDir);
+        if (!refreshToken) {
+          if (applyOAuthHealthToAccount(current.id, current.homeDir, "missing")) {
+            changed++;
+          }
+          missing++;
+          const latest = store.getAccount(current.id) ?? current;
+          details[idx] = {
+            id: latest.id,
+            email: latest.email,
+            status: latest.status,
+            result: "missing",
+          };
+          return;
+        }
+
+        const cfg = getConfig();
+        const proxy = resolveEffectiveProxy(current.proxyUrl, cfg) ?? resolveOutboundProxy();
+        try {
+          const tokens = await renewAccountOAuth(queue, current, refreshToken, proxy);
+          if (tokens) {
+            if (applyOAuthHealthToAccount(current.id, current.homeDir, "valid")) {
+              changed++;
+            }
+            valid++;
+            const latest = store.getAccount(current.id) ?? current;
+            details[idx] = {
+              id: latest.id,
+              email: latest.email,
+              status: latest.status,
+              result: "valid",
+            };
+          } else {
+            transient++;
+            const latest = store.getAccount(current.id) ?? current;
+            details[idx] = {
+              id: latest.id,
+              email: latest.email,
+              status: latest.status,
+              result: "transient",
+            };
+          }
+        } catch (err) {
+          if (err instanceof OAuthRefreshError && err.kind === "permanent") {
+            if (applyOAuthHealthToAccount(current.id, current.homeDir, "expired")) {
+              changed++;
+            }
+            expired++;
+            const latest = store.getAccount(current.id) ?? current;
+            details[idx] = {
+              id: latest.id,
+              email: latest.email,
+              status: latest.status,
+              result: "expired",
+            };
+          } else {
+            transient++;
+            const latest = store.getAccount(current.id) ?? current;
+            if (latest.homeDir === current.homeDir && (includeDisabled || latest.status !== "disabled")) {
+              recordOAuthProbeError(current.id, err);
+            }
+            details[idx] = {
+              id: latest.id,
+              email: latest.email,
+              status: latest.status,
+              result: "transient",
+            };
+          }
+        }
+      });
+    };
+
+    const workerCount = Math.min(concurrency, targets.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < targets.length) {
+          const idx = cursor++;
+          await runOne(idx);
+        }
+      })
+    );
+
+    if (changed > 0) {
+      this.emitAccounts();
+    }
+    return {
+      total: targets.length,
+      valid,
+      expired,
+      missing,
+      transient,
+      changed,
+      details: details.filter((item): item is CheckOAuthDetail => Boolean(item)),
+    };
+  }
+
   /** 单点和批量刷新共用并发上限，同一账号复用进行中的请求。 */
   refreshAccountQuota(accountId: string): Promise<AccountRecord | null> {
     const existing = this.quotaJobs.get(accountId);
@@ -1523,7 +1972,7 @@ export class AccountManager {
     holdSlotUntil: (completion: Promise<unknown>) => void,
   ): Promise<AccountRecord | null> {
     const acc = store.getAccount(accountId);
-    if (!acc) return null;
+    if (!acc || acc.status === "disabled") return acc;
 
     const cfg = getConfig();
     const proxy = resolveEffectiveProxy(acc.proxyUrl, cfg) ?? resolveOutboundProxy();
@@ -1540,8 +1989,6 @@ export class AccountManager {
     ): AccountRecord | null => {
       const latest = store.getAccount(accountId);
       if (!latest || latest.homeDir !== acc.homeDir) return null;
-      const previous = latest.quota;
-      const keepPrevious = !!snapshot.error && previous && Object.values(previous.pools).some(Boolean);
       const restrictionUpdate =
         restriction && latest.status !== "disabled"
           ? {
@@ -1553,7 +2000,7 @@ export class AccountManager {
         ...latest,
         ...(detectedTier ? { tier: detectedTier } : {}),
         ...restrictionUpdate,
-        quota: keepPrevious ? { ...previous, error: snapshot.error } : snapshot,
+        quota: mergeProtectedQuotaSnapshot(latest.quota, snapshot),
         updatedAt: Date.now(),
       };
       store.upsertAccount(updated);
@@ -1562,12 +2009,41 @@ export class AccountManager {
     };
 
     const projectId = acc.quota?.projectId;
-    const failure = (message: string) => persistQuota({
-      fetchedAt: Date.now(),
-      ...(projectId ? { projectId } : {}),
-      pools: emptyPools,
-      error: message.slice(0, 200),
-    });
+    const formatFailureError = (message: string, restriction?: Quota403Restriction): string => {
+      const normalized = message.trim();
+      const targetUrl = restriction?.validationUrl;
+      if (targetUrl) {
+        const suffix = ` (${targetUrl})`;
+        const decodedNormalized = normalized.replace(/\\u0026/gi, "&");
+        const hasUrl = decodedNormalized.includes(targetUrl);
+        if (hasUrl && normalized.length <= MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN) {
+          return normalized;
+        }
+        const urlStart = decodedNormalized.indexOf(targetUrl);
+        if (hasUrl && urlStart >= 0 && urlStart + targetUrl.length <= MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN) {
+          return truncateWithUrlProtection(normalized, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN);
+        }
+        const prefix = hasUrl ? decodedNormalized.slice(0, urlStart).replace(/\s*\($/, "").trimEnd() : normalized;
+        const maxPrefixLen = Math.max(0, MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN - suffix.length);
+        const trimmedPrefix = prefix.slice(0, maxPrefixLen).trimEnd();
+        return trimmedPrefix ? `${trimmedPrefix}${suffix}` : targetUrl;
+      }
+      return truncateWithUrlProtection(
+        normalized,
+        /https?:\/\//i.test(normalized) ? MAX_URL_REASON_TEXT_LEN : 300,
+        MAX_VERIFIED_ERROR_DIAGNOSTIC_LEN
+      );
+    };
+    const failure = (message: string, restriction?: Quota403Restriction) => persistQuota(
+      {
+        fetchedAt: Date.now(),
+        ...(projectId ? { projectId } : {}),
+        pools: emptyPools,
+        error: formatFailureError(message, restriction),
+      },
+      undefined,
+      restriction
+    );
     const credentials = readOAuthCredentials(acc.homeDir);
 
     if (!isLegacyDirectQuotaEnabled()) {
@@ -1594,6 +2070,9 @@ export class AccountManager {
           };
           usageResult = await runUsage(renewed);
         } catch (err) {
+          if (err instanceof OAuthRefreshError && err.kind === "permanent") {
+            applyOAuthHealthToAccount(acc.id, acc.homeDir, "expired");
+          }
           const message = err instanceof Error ? err.message : String(err);
           return failure(`OAuth renewal failed before usage check: ${message}`);
         }
@@ -1612,7 +2091,7 @@ export class AccountManager {
           usageResult.message ?? "DUE_FOR_RENEWAL: access token expired or expiring within 2 minutes"
         );
       }
-      return failure(usageResult.error ?? "Usage check failed");
+      return failure(usageResult.error ?? "Usage check failed", usageResult.restriction);
     }
 
     if (!credentials) return failure("Missing OAuth token");
@@ -1637,6 +2116,9 @@ export class AccountManager {
       if (!tokens) return null;
       result = await fetchQuota(tokens.accessToken);
     } catch (err) {
+      if (err instanceof OAuthRefreshError && err.kind === "permanent") {
+        applyOAuthHealthToAccount(acc.id, acc.homeDir, "expired");
+      }
       const message = err instanceof Error ? err.message : String(err);
       return failure(message);
     }
