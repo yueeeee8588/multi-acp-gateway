@@ -596,6 +596,35 @@ function parseQuotaResetDurationMs(rawText: string): number | undefined {
   return Number.isSafeInteger(durationMs) && durationMs > 0 ? durationMs : undefined;
 }
 
+const TRANSPORT_ERROR_PATTERNS = [
+  "connection reset",
+  "econnreset",
+  "econnrefused",
+  "connection refused",
+  "broken pipe",
+  "epipe",
+  "no such host",
+  "dial tcp",
+  "tls handshake timeout",
+  "i/o timeout",
+  "client.timeout",
+  "etimedout",
+  "context deadline exceeded",
+  "network is unreachable",
+  "socket hang up",
+  "proxyconnect",
+  "use of closed network connection",
+  "wsarecv",
+  "wsasend",
+] as const;
+
+function hasTransportErrorSignal(lower: string): boolean {
+  return (
+    /\beof\b/.test(lower) ||
+    TRANSPORT_ERROR_PATTERNS.some((pattern) => lower.includes(pattern))
+  );
+}
+
 export function classifyUpstreamError(
   rawText: string,
 ): { code: WorkerErrorCode; upstreamStatus: number; retryAfterMs?: number } | null {
@@ -623,6 +652,7 @@ export function classifyUpstreamError(
   }
 
   if (
+    (/eligibility check/i.test(rawText) && /https:\/\/accounts\.google\.com\//i.test(rawText)) ||
     lower.includes("validation_required") ||
     lower.includes("verify your account") ||
     lower.includes("verification required")
@@ -633,6 +663,15 @@ export function classifyUpstreamError(
   if (lower.includes("account_disabled_refused")) {
     return { code: "ACCOUNT_DISABLED_REFUSED", upstreamStatus: 403, retryAfterMs: 10 * 60_000 };
   }
+
+  const status =
+    /\bhttp\s+(403|429)\b/i.exec(lowerWithoutRetryDelay)?.[1] ??
+    /(?:^\s*|\b(?:code|status)["']?\s*[:=]?\s*)(403|429)\b/i.exec(lowerWithoutRetryDelay)?.[1];
+  const hasExplicit429 = /\b429\b/.test(lowerWithoutRetryDelay);
+  const hasEligibilityRateLimitSignal =
+    status !== "403" &&
+    !lower.includes("permission_denied") &&
+    (hasExplicit429 || lower.includes("too many requests"));
 
   if (
     lower.includes("account restricted") ||
@@ -650,7 +689,10 @@ export function classifyUpstreamError(
     lower.includes("account suspended") ||
     lower.includes("account banned") ||
     lower.includes("submit an appeal") ||
-    lower.includes("eligibility check failed") ||
+    (lower.includes("eligibility check failed") &&
+      !hasTransportErrorSignal(lower) &&
+      !hasEligibilityRateLimitSignal) ||
+    lower.includes("account ineligible") ||
     lower.includes("not eligible for antigravity") ||
     lower.includes("does not support google tos")
   ) {
@@ -672,7 +714,6 @@ export function classifyUpstreamError(
     return { code: "AUTH_REQUIRED", upstreamStatus: 401 };
   }
 
-  const hasExplicit429 = /\b429\b/.test(lowerWithoutRetryDelay);
   const isExplicitQuotaOrRateLimit =
     lower.includes("resource_exhausted") ||
     lower.includes("rate limit") ||
@@ -731,20 +772,7 @@ export function classifyUpstreamError(
     return { code: "RESTRICTED", upstreamStatus: 403 };
   }
 
-  if (
-    lower.includes("unexpected eof") ||
-    /\beof\b/.test(lower) ||
-    lower.includes("connection reset") ||
-    lower.includes("econnreset") ||
-    lower.includes("broken pipe") ||
-    lower.includes("epipe") ||
-    lower.includes("no such host") ||
-    lower.includes("dial tcp") ||
-    lower.includes("tls handshake timeout") ||
-    lower.includes("i/o timeout") ||
-    lower.includes("context deadline exceeded") ||
-    lower.includes("socket hang up")
-  ) {
+  if (hasTransportErrorSignal(lower)) {
     return { code: "TRANSPORT_ERROR", upstreamStatus: 502 };
   }
 

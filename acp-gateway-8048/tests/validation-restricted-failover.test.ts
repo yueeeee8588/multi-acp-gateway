@@ -335,3 +335,133 @@ test('database authentication failure does not mask CLI verification', () => {
   const context = { watcher: { getLatestError: () => ({ message: 'UNAUTHENTICATED' }) }, privateLogFile: file, logOffsetBeforeTurn: 0 } as never;
   expect(collectVerifiedTuiError(context)).toEqual({ source: 'tui_cli_log', message: verification });
 });
+
+test('eligibility check failed with transport error classifies as TRANSPORT_ERROR without restricting account', () => {
+  const eofNotice = '⚠ Eligibility Check\n⎿ Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": EOF';
+  expect(classifyUpstreamError(eofNotice)).toEqual({ code: 'TRANSPORT_ERROR', upstreamStatus: 502 });
+  expect(classifyVerifiedUpstreamError(eofNotice, 'tui_cli_log')).toMatchObject({
+    code: 'TRANSPORT_ERROR',
+    upstreamStatus: 502,
+    category: 'upstream_transport',
+    accountImpact: 'family_short',
+  });
+
+  for (const text of [
+    'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels": context deadline exceeded',
+    'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels": connection reset by peer',
+    'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels": proxyconnect tcp: dial tcp 127.0.0.1:7893: connect: connection refused',
+    'Eligibility check failed: http2 disabled: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": EOF',
+    'Eligibility check failed: read tcp 127.0.0.1:50000->127.0.0.1:7893: wsarecv: An existing connection was forcibly closed by the remote host.',
+    'Eligibility check failed: use of closed network connection',
+    'Eligibility check failed: write tcp: broken pipe',
+    'Eligibility check failed: net/http: TLS handshake timeout',
+    'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": net/http: request canceled (Client.Timeout exceeded while awaiting headers)',
+    'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": ETIMEDOUT',
+    'Eligibility check failed: dial tcp 142.250.1.1:443: connect: network is unreachable',
+  ]) {
+    expect(classifyUpstreamError(text)).toEqual({ code: 'TRANSPORT_ERROR', upstreamStatus: 502 });
+    expect(classifyVerifiedUpstreamError(text, 'tui_cli_log')?.accountImpact).toBe('family_short');
+  }
+
+  expect(
+    classifyUpstreamError('Error: Eligibility check failed: Your current account is not eligible for Antigravity.'),
+  ).toEqual({ code: 'RESTRICTED', upstreamStatus: 403 });
+  expect(
+    classifyUpstreamError('Error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.'),
+  ).toMatchObject({ code: 'VALIDATION_REQUIRED', upstreamStatus: 403 });
+  expect(
+    classifyVerifiedUpstreamError('Error: Eligibility check failed: Verify your account to continue. EOF', 'acp_error_frame'),
+  ).toMatchObject({ code: 'VALIDATION_REQUIRED', upstreamStatus: 403, accountImpact: 'account_restricted' });
+  expect(
+    classifyVerifiedUpstreamError('Error: Eligibility check failed: account_disabled_refused: EOF', 'acp_error_frame'),
+  ).toMatchObject({ code: 'ACCOUNT_DISABLED_REFUSED', upstreamStatus: 403, accountImpact: 'account_restricted' });
+  expect(
+    classifyUpstreamError('Error: Eligibility check failed: HTTP 429 Too Many Requests: EOF'),
+  ).toMatchObject({ code: 'QUOTA_EXHAUSTED', upstreamStatus: 429 });
+  expect(
+    classifyUpstreamError('Error: Eligibility check failed: no detail provided'),
+  ).toEqual({ code: 'RESTRICTED', upstreamStatus: 403 });
+
+  for (const text of [
+    'Error: Eligibility check failed: Your current account is not eligible for Antigravity. EOF',
+    'Error: Eligibility check failed: account ineligible. EOF',
+    'Error: Eligibility check failed: Account has been disabled due to tos_violation: EOF',
+    'Error: Eligibility check failed: HTTP 403: connection reset by peer',
+    'Eligibility check failed: PERMISSION_DENIED: connection reset by peer',
+    'Eligibility check failed: #3501 upstream rejected: EOF',
+    'Eligibility check failed: RESTRICTED: EOF',
+  ]) {
+    expect(classifyUpstreamError(text)).toEqual({ code: 'RESTRICTED', upstreamStatus: 403 });
+    expect(classifyVerifiedUpstreamError(text, 'acp_error_frame')?.accountImpact).toBe('account_restricted');
+  }
+
+  expect(classifyUpstreamError('request canceled')).toBeNull();
+});
+
+test('eligibility check preserves 429 without EOF, Retry-After discrimination, Google signin link, and SendUserMessage EOF', () => {
+  const sendUserMsgEof =
+    'SendUserMessage failed: send failed; already reported to the user: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": EOF';
+  expect(classifyUpstreamError(sendUserMsgEof)).toEqual({ code: 'TRANSPORT_ERROR', upstreamStatus: 502 });
+  expect(classifyVerifiedUpstreamError(sendUserMsgEof, 'acp_error_frame')).toMatchObject({
+    code: 'TRANSPORT_ERROR',
+    upstreamStatus: 502,
+    category: 'upstream_transport',
+    accountImpact: 'family_short',
+  });
+
+  for (const plainEof of [
+    'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo": EOF',
+    'unexpected EOF',
+  ]) {
+    expect(classifyUpstreamError(plainEof)).toEqual({ code: 'TRANSPORT_ERROR', upstreamStatus: 502 });
+  }
+
+  for (const linkMsg of [
+    'Eligibility check failed: open https://accounts.google.com/signin/continue EOF',
+    '⚠ Eligibility Check\n⎿ Eligibility check failed: open https://accounts.google.com/signin/continue EOF',
+  ]) {
+    expect(classifyUpstreamError(linkMsg)).toMatchObject({ code: 'VALIDATION_REQUIRED', upstreamStatus: 403 });
+    expect(classifyVerifiedUpstreamError(linkMsg, 'acp_cli_warning')).toMatchObject({
+      code: 'VALIDATION_REQUIRED',
+      upstreamStatus: 403,
+      accountImpact: 'account_restricted',
+    });
+  }
+
+  for (const rateLimited of [
+    'Eligibility check failed: HTTP 429 Too Many Requests',
+    'Error: Eligibility check failed: HTTP 429 Too Many Requests',
+    'Error: Eligibility check failed: HTTP 429',
+    'Error: Eligibility check failed: Too Many Requests',
+    'Error: Eligibility check failed: HTTP 429 Too Many Requests; previous HTTP 403',
+  ]) {
+    expect(classifyUpstreamError(rateLimited)).toMatchObject({ code: 'QUOTA_EXHAUSTED', upstreamStatus: 429 });
+    expect(classifyVerifiedUpstreamError(rateLimited, 'acp_error_frame')?.accountImpact).toBe('family_quota');
+  }
+
+  expect(
+    classifyUpstreamError('Error: Eligibility check failed: HTTP 429; Retry-After: 30'),
+  ).toMatchObject({ code: 'QUOTA_EXHAUSTED', upstreamStatus: 429, retryAfterMs: 30_000 });
+  expect(
+    classifyUpstreamError('Error: Eligibility check failed: HTTP 429 Too Many Requests; Retry-After: 403'),
+  ).toMatchObject({ code: 'QUOTA_EXHAUSTED', upstreamStatus: 429, retryAfterMs: 403_000 });
+
+  for (const stillRestricted of [
+    'Error: Eligibility check failed: Retry-After: 429',
+    'Error: Eligibility check failed: HTTP 403 Forbidden: Too Many Requests',
+    'Error: Eligibility check failed: PERMISSION_DENIED: Too Many Requests',
+    'Error: Eligibility check failed: Your current account is not eligible for Antigravity. HTTP 429',
+    'Error: Eligibility check failed: account_disabled_refused: HTTP 429',
+  ]) {
+    expect(classifyUpstreamError(stillRestricted)?.upstreamStatus).toBe(403);
+    expect(classifyVerifiedUpstreamError(stillRestricted, 'acp_error_frame')?.accountImpact).toBe('account_restricted');
+  }
+  expect(classifyUpstreamError('Error: Eligibility check failed: Retry-After: 429')).toEqual({
+    code: 'RESTRICTED',
+    upstreamStatus: 403,
+  });
+  expect(classifyUpstreamError('Error: Eligibility check failed: account_disabled_refused: HTTP 429')).toMatchObject({
+    code: 'ACCOUNT_DISABLED_REFUSED',
+    upstreamStatus: 403,
+  });
+});
